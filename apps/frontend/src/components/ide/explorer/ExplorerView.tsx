@@ -22,6 +22,8 @@ import { WorkspaceManager } from '../../../services/workspace/WorkspaceManager';
 import { OutlineView } from '../outline/OutlineView';
 import { TimelineView } from '../timeline/TimelineView';
 import { ContextEngine } from '../../../services/quickInput/ContextEngine';
+import { useWorkspaceStore } from '../../../stores/ide/workspaceStore';
+import { AlertCircle, Loader2, RotateCw } from 'lucide-react';
 
 export function ExplorerView() {
   const {
@@ -35,6 +37,7 @@ export function ExplorerView() {
     createState,
     confirmDeleteState,
   } = useWorkspaceTreeStore();
+  const workspaceError = useWorkspaceStore((state) => state.error);
   const parentRef = useRef<HTMLDivElement>(null);
   const hoverTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isCopyDragRef = useRef<boolean>(false);
@@ -308,7 +311,7 @@ export function ExplorerView() {
     [visibleNodes, virtualizer]
   );
 
-  if (isLoading) {
+  if (isLoading && tree.length === 0) {
     return <ExplorerEmptyState type="loading" />;
   }
 
@@ -355,6 +358,30 @@ export function ExplorerView() {
         }}
       />
       <div className="flex flex-col w-full h-full">
+        {isLoading && (
+          <div className="px-2.5 py-1 flex items-center gap-1.5 text-[11px] text-cyan-300 bg-cyan-500/10 border-b border-cyan-500/20 shrink-0">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>Refreshing workspace...</span>
+          </div>
+        )}
+        {workspaceError && !isLoading && (
+          <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-red-300 bg-red-500/10 border-b border-red-500/25 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 text-red-400" />
+              <span className="truncate" title={workspaceError}>
+                {workspaceError}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void WorkspaceManager.reloadWorkspace()}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-500/20 hover:bg-red-500/30 text-red-200 font-medium shrink-0"
+            >
+              <RotateCw className="w-3 h-3" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
         <div className="px-2 py-1 flex-shrink-0 border-b border-border/50">
           <input
             type="text"

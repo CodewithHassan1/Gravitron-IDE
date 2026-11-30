@@ -78,8 +78,16 @@ export const useAuthStore = create<AuthState>()(
           }
         }
         set({ accessToken: null, refreshToken: null, user: null, status: 'UNAUTHENTICATED' });
+        void useModelStore.getState().clearEntitlements();
       },
-      setStatus: (status) => set({ status }),
+      setStatus: (status) => {
+        if (status === 'SESSION_EXPIRED' || status === 'UNAUTHENTICATED') {
+          set({ status, accessToken: null, refreshToken: null, user: null });
+          void useModelStore.getState().clearEntitlements();
+          return;
+        }
+        set({ status });
+      },
     }),
     {
       name: 'ag_auth_session',

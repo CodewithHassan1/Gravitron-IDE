@@ -31,6 +31,9 @@ export function IDEProvider({
   const { setTheme, theme } = useTheme();
   const router = useRouter();
 
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
   useEffect(() => {
     let mounted = true;
     setIsBootstrapped(false);
@@ -47,14 +50,14 @@ export function IDEProvider({
       title: 'Toggle Theme',
       category: 'Preferences',
       handler: () => {
-        setTheme(theme === 'dark' ? 'light' : 'dark');
+        setTheme(themeRef.current === 'dark' ? 'light' : 'dark');
       },
     });
 
     return () => {
       mounted = false;
     };
-  }, [setTheme, theme, setBootstrapStage, setIsBootstrapped]);
+  }, [setTheme, setBootstrapStage, setIsBootstrapped]);
 
   useEffect(() => {
     const onNavigate = (event: any) => {

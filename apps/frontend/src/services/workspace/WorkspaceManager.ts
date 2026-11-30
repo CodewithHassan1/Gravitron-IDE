@@ -36,6 +36,7 @@ export class WorkspaceManagerImpl {
   public activeWorkspaceMetadata: WorkspaceMetadata | null = null;
   public readonly history: WorkspaceHistory;
   private lifecycleLock: Promise<void> = Promise.resolve();
+  private refreshGeneration: number = 0;
   public contentManager: FileContentManager;
   public mutationTracker: MutationTracker;
   public reconciler!: any;
@@ -178,44 +179,30 @@ export class WorkspaceManagerImpl {
       return;
     }
 
+    const startWorkspaceId = WorkspaceSession.getState().metadata?.id;
+    const startRefreshGen = this.refreshGeneration;
     try {
       let entries: { name: string; isDirectory: boolean; isFile: boolean; isSymlink?: boolean }[] =
         [];
       const hasWindow = typeof window !== 'undefined';
       const agApi = hasWindow ? (window as any).agApi : undefined;
-      const globalAgApi = typeof globalThis !== 'undefined' ? (globalThis as any).agApi : undefined;
-      console.log(
-        '[FORENSIC:WM:CHECK_API] hasWindow:',
-        hasWindow,
-        'agApi:',
-        agApi,
-        'globalAgApi:',
-        globalAgApi,
-        'window keys:',
-        hasWindow ? Object.keys(window).filter((k) => k.toLowerCase().includes('ag')) : []
-      );
       if (hasWindow && agApi) {
-        const workspaceId = WorkspaceSession.getState().metadata?.id;
-        console.log(
-          '[FORENSIC:WM:READDIR:BEFORE] workspaceId:',
-          workspaceId,
-          'relative path:',
-          path
-        );
+        const workspaceId = startWorkspaceId;
         const result = await (window as any).agApi.workspace.readDirectory(workspaceId, path);
         entries =
           unwrapIpcResponse<
             { name: string; isDirectory: boolean; isFile: boolean; isSymlink?: boolean }[]
           >(result);
-
-        console.log(
-          '[FORENSIC:WM:READDIR:AFTER] result length:',
-          entries?.length,
-          'entries:',
-          entries
-        );
       } else {
         // Browser handle traversal (simplified for now as fallback)
+      }
+
+      // Ignore stale responses if the workspace closed/switched or a newer refresh superseded this one
+      if (
+        WorkspaceSession.getState().metadata?.id !== startWorkspaceId ||
+        (force && this.refreshGeneration !== startRefreshGen)
+      ) {
+        return;
       }
 
       if (force) {
@@ -784,8 +771,9 @@ export class WorkspaceManagerImpl {
         WorkspaceEvents.emit(WorkspaceEventType.WorkspaceUpdated, undefined);
 
         if (typeof window !== 'undefined' && window.location) {
-          const targetUrl = `/dashboard/ide?id=${encodeURIComponent(metadata.id)}`;
-          if (window.location.pathname !== targetUrl) {
+          const normalizedPath = window.location.pathname.replace(/\.html$/i, '');
+          if (normalizedPath !== '/dashboard' && !normalizedPath.startsWith('/dashboard/ide')) {
+            const targetUrl = `/dashboard/ide?id=${encodeURIComponent(metadata.id)}`;
             WorkspaceEvents.emit(WorkspaceEventType.WorkspaceNavigate, { targetUrl });
             return;
           }
@@ -853,7 +841,9 @@ export class WorkspaceManagerImpl {
     this.vfs = new VirtualFileSystem();
 
     // 8. Empty State
+    this.refreshGeneration += 1;
     WorkspaceSession.clear();
+    useWorkspaceStore.getState().setError(null);
     this.activeWorkspaceId = null;
     this.activeWorkspaceMetadata = null;
 
@@ -871,7 +861,6 @@ export class WorkspaceManagerImpl {
       workspaceId: currentId || 'unknown',
     });
     WorkspaceEvents.emit(WorkspaceEventType.WorkspaceUpdated, undefined);
-    WorkspaceEvents.clearAllListeners();
   }
 
   async closeWorkspace(): Promise<void> {
@@ -962,23 +951,48 @@ export class WorkspaceManagerImpl {
   }
 
   async reloadWorkspace(): Promise<void> {
+    const myGen = ++this.refreshGeneration;
     const operation = async () => {
       const currentId = WorkspaceSession.getWorkspaceId();
-      if (!currentId) return;
+      if (!currentId || myGen !== this.refreshGeneration) return;
 
+      WorkspaceSession.setError(null);
+      useWorkspaceStore.getState().setError(null);
       WorkspaceSession.setLoading(true);
+      WorkspaceEvents.emit(WorkspaceEventType.WorkspaceUpdated, undefined);
 
       try {
         await this.refresh('/');
-        WorkspaceEvents.emit(WorkspaceEventType.WorkspaceUpdated, undefined);
       } catch (error: any) {
-        WorkspaceSession.setError({ code: 'RELOAD_FAILED', message: error.message });
+        if (myGen === this.refreshGeneration) {
+          const message = error?.message || 'Failed to refresh workspace.';
+          console.error('[WorkspaceManager] Workspace refresh failed:', error);
+          WorkspaceSession.setError({ code: 'RELOAD_FAILED', message });
+          useWorkspaceStore.getState().setError(message);
+        }
       } finally {
-        WorkspaceSession.setLoading(false);
+        if (myGen === this.refreshGeneration) {
+          WorkspaceSession.setLoading(false);
+          WorkspaceEvents.emit(WorkspaceEventType.WorkspaceUpdated, undefined);
+        }
       }
     };
-    this.lifecycleLock = this.lifecycleLock.then(operation).catch(console.error);
-    return this.lifecycleLock;
+
+    const currentLock = this.lifecycleLock;
+    const task = (async () => {
+      try {
+        await currentLock;
+      } catch {
+        // Do not deadlock subsequent refreshes if a previous operation failed
+      }
+      await operation();
+    })();
+
+    this.lifecycleLock = task.then(
+      () => {},
+      () => {}
+    );
+    return task;
   }
 
   async restoreWorkspace(workspaceId: string): Promise<boolean> {

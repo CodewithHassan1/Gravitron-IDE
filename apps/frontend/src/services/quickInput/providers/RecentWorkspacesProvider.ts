@@ -32,6 +32,15 @@ export const RecentWorkspacesManager = {
     // Keep top 20
     localStorage.setItem('ag_recent_workspaces', JSON.stringify(workspaces.slice(0, 20)));
   },
+
+  removeWorkspace(path: string) {
+    try {
+      const workspaces = this.getRecentWorkspaces().filter((w) => w.path !== path);
+      localStorage.setItem('ag_recent_workspaces', JSON.stringify(workspaces));
+    } catch {
+      // Ignore storage errors
+    }
+  },
 };
 
 export class RecentWorkspacesProvider implements QuickInputProvider {
