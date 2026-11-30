@@ -1,4 +1,4 @@
-export type SubscriptionTier = 'FREE' | 'PRO' | 'ENTERPRISE';
+export type SubscriptionTier = 'FREE' | 'PLUS' | 'PRO' | 'ENTERPRISE';
 export type SubscriptionStatus = 'ACTIVE' | 'INACTIVE' | 'PAST_DUE' | 'CANCELLED' | 'TRIALING';
 
 export interface CloudModelCatalogEntry {
@@ -38,6 +38,16 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     providerType: 'gemini',
     name: 'Gemini 3.8 Flash',
     description: 'Enhanced agentic tool calling and long-context code analysis.',
+    requiredPlan: 'PRO',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    providerType: 'gemini',
+    name: 'Gemini 4 Hydrogen',
+    description: 'High-efficiency speed-optimized Gemini 4 model with 1M context window.',
     requiredPlan: 'PRO',
     contextWindow: 1000000,
     supportsTools: true,
@@ -117,6 +127,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
 
 const PLAN_RANK: Record<SubscriptionTier, number> = {
   FREE: 0,
+  PLUS: 1,
   PRO: 1,
   ENTERPRISE: 2,
 };
@@ -124,7 +135,13 @@ const PLAN_RANK: Record<SubscriptionTier, number> = {
 export function resolveCloudEntitlements(tierRaw?: string | null, statusRaw?: string | null) {
   const tierUpper = (tierRaw || 'FREE').trim().toUpperCase();
   const requestedTier: SubscriptionTier =
-    tierUpper === 'ENTERPRISE' ? 'ENTERPRISE' : tierUpper === 'PRO' ? 'PRO' : 'FREE';
+    tierUpper === 'ENTERPRISE'
+      ? 'ENTERPRISE'
+      : tierUpper === 'PRO' || tierUpper === 'PRO_PLUS' || tierUpper === 'PRO+'
+        ? 'PRO'
+        : tierUpper === 'PLUS'
+          ? 'PLUS'
+          : 'FREE';
 
   const statusUpper = (statusRaw || 'INACTIVE').trim().toUpperCase();
   const status: SubscriptionStatus =

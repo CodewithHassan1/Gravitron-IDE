@@ -60,6 +60,7 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       JWT_SECRET: ${JWT_SECRET}
       AUTH_PRIVATE_KEY: ${AUTH_PRIVATE_KEY}
+      INTERNAL_PUBLIC_KEY: ${INTERNAL_PUBLIC_KEY}
       AUTH_KID: ${AUTH_KID:-key-v1}
       SMTP_URL: ${SMTP_URL:-}
       FROM_EMAIL: ${FROM_EMAIL:-noreply@example.com}

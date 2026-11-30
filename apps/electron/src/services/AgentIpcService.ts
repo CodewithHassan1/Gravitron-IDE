@@ -316,18 +316,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
                 this.cachedEntitlements &&
                 this.cachedEntitlements.permittedCloudModels.includes(modelToUse)
               ) {
-                credentialSource = 'subscription';
-                // Subscription-backed cloud model still requires configured provider credential on host if gateway doesn't proxy inference
-                const fallbackEnvKey = this.credentialStore.getApiKey(resolvedProviderType);
-                if (!fallbackEnvKey) {
-                  throw new Error(
-                    `Model '${modelToUse}' is permitted on your ${this.cachedEntitlements.plan} plan, but no ${resolvedProviderType} API key is configured on this desktop host.`
-                  );
-                }
-                resolvedConfig.apiKey = fallbackEnvKey;
+                throw new Error(
+                  `${resolvedProviderType.toUpperCase()} (${modelToUse}) uses BYOK (Bring Your Own Key) on desktop. Your ${this.cachedEntitlements.plan} plan permits this model, but no ${resolvedProviderType} API key is configured on this computer. Add your API key in AI Settings -> Providers & Credentials, or select a Local Offline Model.`
+                );
               } else {
                 throw new Error(
-                  `No API key configured for provider '${resolvedProviderType}'. Please configure your API key in AI Assistant Settings or select an entitled model.`
+                  `No ${resolvedProviderType} BYOK API key is configured on this desktop host, and '${modelToUse}' is not unlocked on your current plan (${this.cachedEntitlements?.plan || 'UNVERIFIED'}). Configure your ${resolvedProviderType} API key in AI Settings or select an installed Local Offline Model.`
                 );
               }
             }
@@ -573,6 +567,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           const gatewayUrl = this.getGatewayUrl();
           const res = await fetch(`${gatewayUrl}/api/v1/account/entitlements`, {
             method: 'GET',
+            cache: 'no-store',
             headers: {
               Authorization: `Bearer ${payload.accessToken}`,
             },

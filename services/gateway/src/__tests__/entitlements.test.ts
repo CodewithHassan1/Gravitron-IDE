@@ -14,7 +14,12 @@ describe('resolveCloudEntitlements', () => {
     expect(pastDuePro.permittedCloudModels).not.toContain('gemini-3.5-flash');
   });
 
-  it('unlocks PRO models when PRO subscription is ACTIVE or TRIALING, and ENTERPRISE models on ENTERPRISE', () => {
+  it('unlocks PRO/PLUS models when PLUS or PRO subscription is ACTIVE or TRIALING, and ENTERPRISE models on ENTERPRISE', () => {
+    const plusRes = resolveCloudEntitlements('PLUS', 'ACTIVE');
+    expect(plusRes.effectivePlan).toBe('PLUS');
+    expect(plusRes.permittedCloudModels).toContain('gemini-3.5-flash');
+    expect(plusRes.permittedCloudModels).not.toContain('gemini-3.1-pro-preview');
+
     const proRes = resolveCloudEntitlements('PRO', 'ACTIVE');
     expect(proRes.effectivePlan).toBe('PRO');
     expect(proRes.permittedCloudModels).toContain('gemini-3.5-flash');

@@ -1,6 +1,7 @@
-export type SubscriptionTier = 'FREE' | 'PRO' | 'ENTERPRISE';
+export type SubscriptionTier = 'FREE' | 'PLUS' | 'PRO' | 'ENTERPRISE';
 export type SubscriptionStatus = 'ACTIVE' | 'INACTIVE' | 'PAST_DUE' | 'CANCELLED' | 'TRIALING';
 export type CredentialSource = 'subscription' | 'byok' | 'local';
+export type CloudExecutionRoute = 'byok' | 'managed';
 
 export interface CloudModelCatalogEntry {
   id: string;
@@ -8,6 +9,7 @@ export interface CloudModelCatalogEntry {
   name: string;
   description: string;
   requiredPlan: SubscriptionTier;
+  executionRoute: CloudExecutionRoute;
   contextWindow: number;
   supportsTools: boolean;
   supportsVision: boolean;
@@ -43,6 +45,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Gemini 3.5 Flash Lite',
     description: 'Fast, low-latency starter coding and general assistant model.',
     requiredPlan: 'FREE',
+    executionRoute: 'byok',
     contextWindow: 1000000,
     supportsTools: true,
     supportsVision: true,
@@ -53,6 +56,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Gemini 3.5 Flash',
     description: 'Balanced speed and reasoning for repository tasks and multi-file edits.',
     requiredPlan: 'PRO',
+    executionRoute: 'byok',
     contextWindow: 1000000,
     supportsTools: true,
     supportsVision: true,
@@ -63,6 +67,18 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Gemini 3.8 Flash',
     description: 'Enhanced agentic tool calling and long-context code analysis.',
     requiredPlan: 'PRO',
+    executionRoute: 'byok',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    providerType: 'gemini',
+    name: 'Gemini 4 Hydrogen',
+    description: 'High-efficiency speed-optimized Gemini 4 model with 1M context window.',
+    requiredPlan: 'PRO',
+    executionRoute: 'byok',
     contextWindow: 1000000,
     supportsTools: true,
     supportsVision: true,
@@ -73,6 +89,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Gemini 3.1 Pro',
     description: 'Deep frontier reasoning and complex architecture refactoring.',
     requiredPlan: 'ENTERPRISE',
+    executionRoute: 'byok',
     contextWindow: 2000000,
     supportsTools: true,
     supportsVision: true,
@@ -83,6 +100,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'GPT-4o Mini',
     description: 'Compact OpenAI model for quick edits and tool-assisted tasks.',
     requiredPlan: 'PRO',
+    executionRoute: 'byok',
     contextWindow: 128000,
     supportsTools: true,
     supportsVision: true,
@@ -93,6 +111,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'GPT-4o',
     description: 'Full-capability OpenAI flagship for coding and multimodal workflows.',
     requiredPlan: 'ENTERPRISE',
+    executionRoute: 'byok',
     contextWindow: 128000,
     supportsTools: true,
     supportsVision: true,
@@ -103,6 +122,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'OpenAI o3-mini',
     description: 'Dedicated reasoning model for complex debugging and planning.',
     requiredPlan: 'ENTERPRISE',
+    executionRoute: 'byok',
     contextWindow: 200000,
     supportsTools: true,
     supportsVision: false,
@@ -113,6 +133,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Claude 3.5 Haiku',
     description: 'Fast Anthropic coding model with reliable tool calling.',
     requiredPlan: 'PRO',
+    executionRoute: 'byok',
     contextWindow: 200000,
     supportsTools: true,
     supportsVision: true,
@@ -123,6 +144,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Claude 3.5 Sonnet',
     description: 'High-precision Anthropic coding and multi-file agent model.',
     requiredPlan: 'ENTERPRISE',
+    executionRoute: 'byok',
     contextWindow: 200000,
     supportsTools: true,
     supportsVision: true,
@@ -133,6 +155,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
     name: 'Claude 3.7 Sonnet',
     description: 'Extended thinking Anthropic flagship for deep software engineering.',
     requiredPlan: 'ENTERPRISE',
+    executionRoute: 'byok',
     contextWindow: 200000,
     supportsTools: true,
     supportsVision: true,
@@ -141,6 +164,7 @@ export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
 
 const PLAN_RANK: Record<SubscriptionTier, number> = {
   FREE: 0,
+  PLUS: 1,
   PRO: 1,
   ENTERPRISE: 2,
 };
@@ -148,7 +172,8 @@ const PLAN_RANK: Record<SubscriptionTier, number> = {
 export function normalizeSubscriptionTier(raw?: string | null): SubscriptionTier {
   const upper = (raw || 'FREE').trim().toUpperCase();
   if (upper === 'ENTERPRISE') return 'ENTERPRISE';
-  if (upper === 'PRO') return 'PRO';
+  if (upper === 'PRO' || upper === 'PRO_PLUS' || upper === 'PRO+') return 'PRO';
+  if (upper === 'PLUS') return 'PLUS';
   return 'FREE';
 }
 

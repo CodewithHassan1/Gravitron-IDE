@@ -64,6 +64,7 @@ const DEFAULT_MODELS: Record<AgentProtocol.SupportedProviderType, string[]> = {
     'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
     'gemini-3.8-flash',
+    'gemini-4-hydrogen',
     'gemini-3.1-pro-preview',
   ],
   anthropic: [
@@ -79,6 +80,7 @@ const MODEL_FRIENDLY_NAMES: Record<string, string> = {
   'gemini-3.5-flash': 'Gemini 3.5 Flash',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
   'claude-3-5-sonnet-20241022': 'Claude 3.5 Sonnet',
   'claude-3-7-sonnet-20250219': 'Claude 3.7 Sonnet',
@@ -180,6 +182,8 @@ export function AIChatPanel() {
 
   const [agentManager, setAgentManager] = useState<AgentManager | null>(null);
   const entitlements = useModelStore((s) => s.entitlements);
+  const entitlementsLoading = useModelStore((s) => s.entitlementsLoading);
+  const entitlementsError = useModelStore((s) => s.entitlementsError);
   const fetchEntitlements = useModelStore((s) => s.fetchEntitlements);
   const localSnapshot = useModelStore((s) => s.localSnapshot);
   const refreshLocalModels = useModelStore((s) => s.refreshLocalModels);
@@ -428,11 +432,21 @@ export function AIChatPanel() {
           await modelManager.loadModel(selectedModel);
           await refreshLocalModels();
         }
-      } else if (entitlements) {
+      } else {
         const providerEntry = providerConfig?.providers.find((p) => p.type === selectedProvider);
         const hasByok = Boolean(providerEntry?.isConfigured);
-        const isEntitled = entitlements.permittedCloudModels.includes(selectedModel);
-        if (!isEntitled && !hasByok) {
+        const isEntitled = entitlements
+          ? entitlements.permittedCloudModels.includes(selectedModel)
+          : false;
+
+        if (!hasByok) {
+          throw new Error(
+            `${selectedProvider.toUpperCase()} (${selectedModel}) uses BYOK (Bring Your Own Key) on desktop${
+              isEntitled && entitlements ? ` and is permitted on your ${entitlements.plan} plan` : ''
+            }, but no ${selectedProvider} API key is configured on this computer. Add your API key in AI Settings -> Providers & Credentials, or select a Local Offline Model.`
+          );
+        }
+        if (entitlements && !isEntitled && !hasByok) {
           throw new Error(
             `Model "${selectedModel}" requires a higher Gravitron subscription (${entitlements.plan} plan active) or your own BYOK API key in Provider Settings.`
           );
@@ -1592,11 +1606,24 @@ export function AIChatPanel() {
                       <span className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Select AI Model
                       </span>
-                      {entitlements && (
+                      {entitlementsLoading ? (
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-semibold">
+                          Verifying plan...
+                        </span>
+                      ) : entitlements ? (
                         <span className="text-[9px] px-1.5 py-0.5 rounded bg-primary/15 text-primary font-semibold">
                           {entitlements.plan} Plan
                         </span>
-                      )}
+                      ) : entitlementsError ? (
+                        <button
+                          type="button"
+                          onClick={() => accessToken && void fetchEntitlements(accessToken)}
+                          className="text-[9px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 font-semibold"
+                          title={entitlementsError}
+                        >
+                          Plan Unverified · Retry
+                        </button>
+                      ) : null}
                     </div>
 
                     {/* Local Offline Models */}
@@ -1691,15 +1718,15 @@ export function AIChatPanel() {
                           {DEFAULT_MODELS[key].map((m) => {
                             const entitled = entitlements
                               ? entitlements.permittedCloudModels.includes(m)
-                              : true;
-                            const unlocked = entitled || hasByok;
+                              : false;
+                            const executableReady = hasByok;
                             const isSelected =
                               selectedProvider === key && selectedModel === m;
                             return (
                               <button
                                 key={m}
                                 onClick={() => {
-                                  if (!unlocked) {
+                                  if (!executableReady) {
                                     setIsModelPickerOpen(false);
                                     handleOpenSettings('providers');
                                     return;
@@ -1709,25 +1736,43 @@ export function AIChatPanel() {
                                   setIsModelPickerOpen(false);
                                 }}
                                 title={
-                                  unlocked
-                                    ? undefined
-                                    : 'Upgrade plan or add your own BYOK API key in Provider Settings'
+                                  executableReady
+                                    ? `Ready via configured ${label} BYOK API key`
+                                    : entitled
+                                      ? `Permitted on your ${entitlements?.plan} plan, but requires a ${label} BYOK API key`
+                                      : 'Requires higher subscription plan or your own BYOK API key in Provider Settings'
                                 }
                                 className={cn(
-                                  'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between',
+                                  'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
                                   isSelected
                                     ? 'bg-primary/20 text-primary font-medium'
-                                    : unlocked
+                                    : executableReady
                                       ? 'text-zinc-300 hover:bg-zinc-800'
                                       : 'text-zinc-500 hover:bg-zinc-800/60'
                                 )}
                               >
                                 <span className="truncate">{MODEL_FRIENDLY_NAMES[m] || m}</span>
                                 <span className="flex items-center space-x-1 shrink-0">
-                                  {!unlocked && (
-                                    <span className="inline-flex items-center space-x-0.5 text-[9px] px-1 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50">
-                                      <Lock className="w-2.5 h-2.5" />
-                                      <span>Upgrade</span>
+                                  {!executableReady && (
+                                    <span
+                                      className={cn(
+                                        'inline-flex items-center space-x-0.5 text-[9px] px-1 py-0.2 rounded border',
+                                        entitled
+                                          ? 'bg-sky-950/60 text-sky-300 border-sky-800/50'
+                                          : 'bg-amber-950/60 text-amber-300 border-amber-800/50'
+                                      )}
+                                    >
+                                      {entitled ? (
+                                        <>
+                                          <KeyRound className="w-2.5 h-2.5" />
+                                          <span>BYOK Key</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Lock className="w-2.5 h-2.5" />
+                                          <span>Plan / BYOK</span>
+                                        </>
+                                      )}
                                     </span>
                                   )}
                                   {isSelected && <Check className="w-3 h-3 text-primary" />}

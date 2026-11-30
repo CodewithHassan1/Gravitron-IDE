@@ -9,6 +9,7 @@ import { WorkspaceLifecycleState } from '../../services/workspace/types';
 import { FirstLaunchSetupWizard } from '../ide/models/FirstLaunchSetupWizard';
 import { ModelMarketplaceView } from '../ide/models/ModelMarketplaceView';
 import { useModelStore } from '../../stores/useModelStore';
+import { useAuthStore } from '../../stores/auth';
 import { modelManager } from '../../services/models/ModelManager';
 import { X } from 'lucide-react';
 
@@ -31,8 +32,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const setMarketplaceOpen = useModelStore((s) => s.setMarketplaceOpen);
   const setSetupWizardOpen = useModelStore((s) => s.setSetupWizardOpen);
   const refreshLocalModels = useModelStore((s) => s.refreshLocalModels);
+  const fetchEntitlements = useModelStore((s) => s.fetchEntitlements);
   const applyDownloadProgress = useModelStore((s) => s.applyDownloadProgress);
   const applyRuntimeStatus = useModelStore((s) => s.applyRuntimeStatus);
+  const accessToken = useAuthStore((s) => s.accessToken);
+  const authStatus = useAuthStore((s) => s.status);
 
   // 1. Auth Routing Bypass (normalize .html suffix for static Electron app:// routes)
   const normalizedPath = (pathname || '/').replace(/\.html$/i, '') || '/';
@@ -58,6 +62,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       unsubRuntime();
     };
   }, [applyDownloadProgress, applyRuntimeStatus, isAuthPage, refreshLocalModels, setSetupWizardOpen]);
+
+  useEffect(() => {
+    if (authStatus === 'AUTHENTICATED' && accessToken && !isAuthPage) {
+      void fetchEntitlements(accessToken);
+    }
+  }, [accessToken, authStatus, fetchEntitlements, isAuthPage]);
 
   if (isAuthPage) {
     return <main className="flex-1 overflow-auto bg-background text-foreground">{children}</main>;

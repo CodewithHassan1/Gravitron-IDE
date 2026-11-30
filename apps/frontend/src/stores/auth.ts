@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { useModelStore } from './useModelStore';
 
 export type AuthStatus =
   | 'UNAUTHENTICATED'
@@ -39,6 +40,12 @@ export const useAuthStore = create<AuthState>()(
           }
         }
         set({ accessToken, refreshToken: refreshToken ?? null, user, status });
+        if (accessToken && status === 'AUTHENTICATED') {
+          void useModelStore
+            .getState()
+            .clearEntitlements()
+            .then(() => useModelStore.getState().fetchEntitlements(accessToken));
+        }
       },
       updateTokens: (accessToken, refreshToken) => {
         if (typeof window !== 'undefined') {
@@ -56,6 +63,9 @@ export const useAuthStore = create<AuthState>()(
           refreshToken: refreshToken ?? state.refreshToken,
           status: 'AUTHENTICATED',
         }));
+        if (accessToken) {
+          void useModelStore.getState().fetchEntitlements(accessToken);
+        }
       },
       logout: () => {
         if (typeof window !== 'undefined') {
