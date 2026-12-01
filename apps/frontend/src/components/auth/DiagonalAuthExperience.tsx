@@ -91,7 +91,7 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
     }
   }, [login, router]);
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (linkConfirmed = false) => {
     const gw = getGatewayUrl();
     if (!gw) {
       setIsModalOpen(true);
@@ -100,6 +100,27 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
     setError('');
     setGoogleBusy(true);
     try {
+      const electronAuth = (window as any).agApi?.auth;
+      if (electronAuth?.startGoogleOAuth) {
+        const result = await electronAuth.startGoogleOAuth({
+          gatewayUrl: gw,
+          linkConfirmed,
+        });
+        if (result?.success && result?.accessToken && result?.user) {
+          login(result.user, result.accessToken, result.refreshToken);
+          router.replace('/dashboard');
+          return;
+        }
+        if (result?.requiresAccountLink) {
+          setError(
+            result.error ||
+              `An email/password account already exists for ${result.email || 'this email'}. Sign in with your password or click Continue with Google again to link accounts.`
+          );
+          return;
+        }
+        throw new Error(result?.error || 'Google Sign-In did not complete.');
+      }
+
       const redirectUri = `${window.location.origin}${window.location.pathname}`;
       const res = await fetch(
         `${gw.replace(/\/+$/, '')}/api/v1/auth/google/start?redirectUri=${encodeURIComponent(redirectUri)}`
@@ -111,6 +132,17 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
       window.location.href = body.authUrl;
     } catch (err: any) {
       setError(err?.message || 'Failed to start Google Sign-In.');
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handleCancelGoogleSignIn = async () => {
+    try {
+      await (window as any).agApi?.auth?.cancelGoogleOAuth?.();
+    } catch {
+      // ignore
+    } finally {
       setGoogleBusy(false);
     }
   };
@@ -493,6 +525,15 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
                   : 'Continue with Google (Server Setup Required)'}
             </span>
           </button>
+          {googleBusy && (
+            <button
+              type="button"
+              onClick={() => void handleCancelGoogleSignIn()}
+              className="w-full text-center text-[11px] text-zinc-400 hover:text-zinc-200 underline"
+            >
+              Cancel Google Sign-In
+            </button>
+          )}
           <p className="text-[10px] text-zinc-500 text-center">
             Google Sign-In authenticates your Gravitron account only. Connect Gemini, OpenAI, or
             Claude separately in AI Provider Connections.

@@ -245,24 +245,62 @@ fastify.get('/api/v1/auth/google/start', async (request, reply) => {
         'Google Sign-In is not configured on this Auth server (missing GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET). Use email/password sign-in or configure Google OAuth credentials.',
     });
   }
-  const query = (request.query || {}) as { redirectUri?: string; redirect?: string };
+  const query = (request.query || {}) as {
+    redirectUri?: string;
+    desktopCallbackUrl?: string;
+    redirect?: string;
+  };
+  let desktopCallbackUrl: string | undefined;
+  if (query.desktopCallbackUrl) {
+    if (!/^http:\/\/127\.0\.0\.1:\d{1,5}\/callback$/.test(query.desktopCallbackUrl)) {
+      return reply.status(400).send({ error: 'Invalid desktopCallbackUrl. Must be http://127.0.0.1:<port>/callback.' });
+    }
+    desktopCallbackUrl = query.desktopCallbackUrl;
+  }
+  const effectiveRedirectUri =
+    query.redirectUri || process.env.GOOGLE_REDIRECT_URI || 'http://localhost:3000/login';
+
   const state = crypto.randomBytes(24).toString('base64url');
   const { codeVerifier, codeChallenge } = OIDCClient.createPkcePair();
   await redis.set(
     `oauth:google:state:${state}`,
-    JSON.stringify({ codeVerifier, redirectUri: query.redirectUri }),
+    JSON.stringify({ codeVerifier, redirectUri: effectiveRedirectUri, desktopCallbackUrl }),
     'EX',
     600
   );
   const authUrl = googleOidc.buildAuthorizationUrl({
     state,
     codeChallenge,
-    redirectUri: query.redirectUri,
+    redirectUri: effectiveRedirectUri,
   });
   if (query.redirect === '1') {
     return reply.redirect(authUrl);
   }
-  return reply.send({ authUrl, state });
+  return reply.send({ authUrl, state, redirectUri: effectiveRedirectUri });
+});
+
+fastify.get('/api/v1/auth/google/desktop-callback', async (request, reply) => {
+  const query = (request.query || {}) as { code?: string; state?: string; error?: string };
+  if (!query.state) {
+    return reply.status(400).type('text/plain').send('Missing OAuth state parameter.');
+  }
+  const rawState = await redis.get(`oauth:google:state:${query.state}`);
+  if (!rawState) {
+    return reply.status(400).type('text/plain').send('Invalid or expired OAuth state.');
+  }
+  const parsed = JSON.parse(rawState) as { desktopCallbackUrl?: string };
+  if (
+    !parsed.desktopCallbackUrl ||
+    !/^http:\/\/127\.0\.0\.1:\d{1,5}\/callback$/.test(parsed.desktopCallbackUrl)
+  ) {
+    return reply.status(400).type('text/plain').send('No valid desktop loopback callback registered for this state.');
+  }
+
+  const target = new URL(parsed.desktopCallbackUrl);
+  target.searchParams.set('state', query.state);
+  if (query.code) target.searchParams.set('code', query.code);
+  if (query.error) target.searchParams.set('error', query.error);
+  return reply.redirect(target.toString());
 });
 
 fastify.post('/api/v1/auth/google/callback', async (request, reply) => {

@@ -107,6 +107,10 @@ export const Channels = {
     ListOrchestrationRunsRequest: 'agent/listOrchestrationRunsRequest',
     CancelOrchestrationRequest: 'agent/cancelOrchestrationRequest',
   },
+  Auth: {
+    StartGoogleOAuthRequest: 'auth/startGoogleOAuthRequest',
+    CancelGoogleOAuthRequest: 'auth/cancelGoogleOAuthRequest',
+  },
   Models: {
     GetCatalogSnapshotRequest: 'models/getCatalogSnapshotRequest',
     GetHardwareProfileRequest: 'models/getHardwareProfileRequest',

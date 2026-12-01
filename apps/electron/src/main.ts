@@ -83,6 +83,7 @@ import { DockerBackend } from './services/terminal/pty/DockerBackend';
 import { WebSocketTerminalServer } from './services/WebSocketTerminalServer';
 import { IntelligenceManager } from './services/IntelligenceManager';
 import { AgentIpcService } from './services/AgentIpcService';
+import { GoogleOAuthService } from './services/GoogleOAuthService';
 import { ConfigService } from './services/ConfigService';
 import { ModelManagerService } from './services/models/ModelManagerService';
 import { GitService } from './services/GitService';
@@ -203,6 +204,13 @@ host.getServiceContainer().register(
   new TaskService(
     () => host.getServiceContainer().get(ServiceIds.Window),
     () => host.getServiceContainer().get(ServiceIds.WorkspaceExecution)
+  )
+);
+
+host.getServiceContainer().register(
+  new GoogleOAuthService(
+    windowService,
+    configService
   )
 );
 

@@ -129,6 +129,7 @@ const PUBLIC_AUTH_ROUTES = [
   '/api/v1/auth/google/config',
   '/api/v1/auth/google/start',
   '/api/v1/auth/google/callback',
+  '/api/v1/auth/google/desktop-callback',
   '/api/v1/auth/.well-known/jwks.json',
   '/auth.v1.AuthService/Register',
   '/auth.v1.AuthService/Login',
@@ -211,6 +212,26 @@ fastify.register(httpProxy, {
 });
 
 // Web Browser Link for Email Verification (clicked directly from user's email client)
+fastify.get('/login', async (request: FastifyRequest, reply: FastifyReply) => {
+  const query = (request.query || {}) as { code?: string; state?: string; error?: string };
+  if (!query.state || (!query.code && !query.error)) {
+    return reply.status(400).type('text/plain').send('Missing OAuth callback parameters.');
+  }
+  const authBase = (process.env.AUTH_SERVICE_URL || 'http://localhost:3001').replace(/\/+$/, '');
+  const upstream = new URL(`${authBase}/api/v1/auth/google/desktop-callback`);
+  upstream.searchParams.set('state', query.state);
+  if (query.code) upstream.searchParams.set('code', query.code);
+  if (query.error) upstream.searchParams.set('error', query.error);
+
+  const res = await fetch(upstream.toString(), { redirect: 'manual' });
+  const location = res.headers.get('location');
+  if (res.status >= 300 && res.status < 400 && location) {
+    return reply.redirect(location);
+  }
+  const text = await res.text().catch(() => 'OAuth callback failed.');
+  return reply.status(res.status || 400).type('text/plain').send(text);
+});
+
 fastify.get('/verify-email', async (request: FastifyRequest, reply: FastifyReply) => {
   const query = (request.query || {}) as Record<string, string | undefined>;
   const token = query?.token;

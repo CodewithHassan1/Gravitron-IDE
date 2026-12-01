@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
-import { BrowserWindow, app } from 'electron';
+import { BrowserWindow, app, shell } from 'electron';
 import { Channels } from '@ag/protocol';
 import { ILifecycleService, IpcHandlerRegistration } from './IService';
 import { NavigationPolicy } from '../security/NavigationPolicy';
@@ -102,6 +102,17 @@ export class WindowService implements IWindowService {
     });
 
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          void shell.openExternal(parsed.toString()).catch((err) => {
+            console.warn(`Failed to open external URL ${url}:`, err);
+          });
+          return { action: 'deny' };
+        }
+      } catch {
+        // Invalid URL
+      }
       if (!NavigationPolicy.isPopupAllowed(url)) {
         console.warn(`Blocked unauthorized popup window to: ${url}`);
         return { action: 'deny' };

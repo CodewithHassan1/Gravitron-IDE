@@ -13,6 +13,7 @@ export const ServiceIds = {
   Intelligence: Symbol.for('Intelligence'),
   Tasks: Symbol.for('Tasks'),
   AgentIpc: Symbol.for('AgentIpc'),
+  GoogleOAuth: Symbol.for('GoogleOAuth'),
   Settings: Symbol.for('Settings'),
   Telemetry: Symbol.for('Telemetry'),
   Update: Symbol.for('Update'),
