@@ -85,6 +85,9 @@ import { IntelligenceManager } from './services/IntelligenceManager';
 import { AgentIpcService } from './services/AgentIpcService';
 import { ConfigService } from './services/ConfigService';
 import { ModelManagerService } from './services/models/ModelManagerService';
+import { GitService } from './services/GitService';
+import { ExtensionService } from './services/ExtensionService';
+import { NodeDebugService } from './services/NodeDebugService';
 
 // Register custom protocol for loading Next.js static export files securely
 protocol.registerSchemesAsPrivileged([
@@ -154,9 +157,13 @@ host.getServiceContainer().register(new MenuService());
 host.getServiceContainer().register(configService);
 
 const workspaceService = new WorkspaceService(fileWatcherService, eventBroker);
+const nodeDebugService = new NodeDebugService(() => host.getServiceContainer().get(ServiceIds.Window));
 workspaceService.onWorkspaceClosed((workspaceId) => {
   executionService.cleanupWorkspace(workspaceId).catch((err) => {
     console.error(`[main] Failed to cleanup workspace terminals for ${workspaceId}:`, err);
+  });
+  nodeDebugService.cleanupWorkspace(workspaceId).catch((err) => {
+    console.error(`[main] Failed to cleanup debug session for ${workspaceId}:`, err);
   });
 });
 
@@ -166,6 +173,9 @@ const modelManagerService = new ModelManagerService(windowService);
 host.getServiceContainer().register(workspaceService);
 host.getServiceContainer().register(intelligenceManager);
 host.getServiceContainer().register(modelManagerService);
+host.getServiceContainer().register(new GitService());
+host.getServiceContainer().register(new ExtensionService());
+host.getServiceContainer().register(nodeDebugService);
 
 host
   .getServiceContainer()

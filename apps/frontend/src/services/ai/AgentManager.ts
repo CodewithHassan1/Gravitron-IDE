@@ -288,6 +288,78 @@ export class AgentManager {
     await (window as any).agApi?.agent?.clearEntitlements?.();
   }
 
+  async getProviderConnections(): Promise<any[]> {
+    const api = this.ensureAvailable('getProviderConnections');
+    return await api.getProviderConnections();
+  }
+
+  async connectProvider(payload: any): Promise<any> {
+    const api = this.ensureAvailable('connectProvider');
+    return await api.connectProvider(payload);
+  }
+
+  async disconnectProvider(providerType: string): Promise<any[]> {
+    const api = this.ensureAvailable('disconnectProvider');
+    return await api.disconnectProvider(providerType);
+  }
+
+  async setActiveUser(userId?: string | null): Promise<any[]> {
+    if (!this.isAvailable()) return [];
+    return await (window as any).agApi?.agent?.setActiveUser?.(userId);
+  }
+
+  async startOrchestration(params: {
+    workspaceId: string;
+    conversationId: string;
+    prompt: string;
+    providerType?: AgentProtocol.SupportedProviderType;
+    providerConfig?: any;
+    model?: string;
+    options?: any;
+    limits?: Partial<AgentProtocol.OrchestrationLimits>;
+  }): Promise<{ agentId: string; runId: string }> {
+    const api = this.ensureAvailable('startOrchestration');
+    const accessToken = await this.ensureValidAccessToken(false);
+    return await api.startOrchestration({ ...params, accessToken });
+  }
+
+  async resumeOrchestration(params: {
+    runId: string;
+    workspaceId: string;
+    conversationId?: string;
+    prompt?: string;
+    providerType?: AgentProtocol.SupportedProviderType;
+    providerConfig?: any;
+    model?: string;
+    options?: any;
+  }): Promise<{ agentId: string; runId: string }> {
+    const api = this.ensureAvailable('resumeOrchestration');
+    const accessToken = await this.ensureValidAccessToken(false);
+    return await api.resumeOrchestration({ ...params, accessToken });
+  }
+
+  async getOrchestrationRun(
+    runId: string
+  ): Promise<AgentProtocol.OrchestrationRunState | null> {
+    const api = this.ensureAvailable('getOrchestrationRun');
+    return await api.getOrchestrationRun(runId);
+  }
+
+  async listOrchestrationRuns(
+    workspaceId?: string
+  ): Promise<AgentProtocol.OrchestrationRunState[]> {
+    const api = this.ensureAvailable('listOrchestrationRuns');
+    return await api.listOrchestrationRuns(workspaceId);
+  }
+
+  async cancelOrchestration(
+    runId: string,
+    pauseForResume = false
+  ): Promise<{ cancelled: boolean }> {
+    const api = this.ensureAvailable('cancelOrchestration');
+    return await api.cancelOrchestration(runId, pauseForResume);
+  }
+
   dispose(): void {
     if (this.subscription) {
       try {

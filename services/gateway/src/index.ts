@@ -126,6 +126,9 @@ const PUBLIC_AUTH_ROUTES = [
   '/api/v1/auth/resetPassword',
   '/api/v1/auth/verifyEmail',
   '/api/v1/auth/resendVerification',
+  '/api/v1/auth/google/config',
+  '/api/v1/auth/google/start',
+  '/api/v1/auth/google/callback',
   '/api/v1/auth/.well-known/jwks.json',
   '/auth.v1.AuthService/Register',
   '/auth.v1.AuthService/Login',
@@ -777,22 +780,9 @@ fastify.post(
     };
 
     try {
-      // Backend enforcement of cloud model entitlements when using subscription credentials
-      if (body.credentialSource === 'subscription' && typeof body.model === 'string' && body.model.trim()) {
-        const externalBearerToken = (request as any).externalContext?.externalBearerToken;
-        const entitlements = await fetchAuthoritativeEntitlements(s2sToken, externalBearerToken);
-        if (!entitlements.permittedCloudModels.includes(body.model.trim())) {
-          return reply.status(403).send({
-            error: `Model '${body.model.trim()}' is not included in your ${entitlements.plan} subscription (${entitlements.subscriptionStatus}). Upgrade your plan or configure your own provider API key (BYOK).`,
-          });
-        }
-        if (entitlements.quotas.tokensUsed >= entitlements.quotas.maxAgentTokens) {
-          return reply.status(403).send({
-            error: 'Monthly subscription agent token quota exhausted. Upgrade your plan or use BYOK credentials.',
-          });
-        }
-      }
-
+      // Gravitron does not enforce Gravitron subscription tiers on external models.
+      // Model execution is authorized by authenticated Gravitron identity + workspace RBAC,
+      // while actual provider credentials are validated directly against the user's connected provider.
       const authz = await authorizeExecution(s2sToken, { workspaceId, orgId: body.orgId });
       const delegation = await mintAgentDelegation(authz);
 
@@ -807,6 +797,329 @@ fastify.post(
       logger.error(logCtx, `Delegation issuance failed: ${err.message}`);
       return reply.status(502).send({ error: 'Delegation issuance failed' });
     }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// M10: Cross-Tenant Agent Delegation, Explicit Consent, Revocation & Audit
+// ---------------------------------------------------------------------------
+interface CrossTenantConsentRecord {
+  consentId: string;
+  grantorOrgId: string;
+  granteeOrgId: string;
+  targetWorkspaceId: string;
+  allowedScopes: string[];
+  grantedByUserId: string;
+  expiresAt: number;
+  revokedAt?: number;
+  createdAt: number;
+}
+
+interface CrossTenantAuditRecord {
+  auditId: string;
+  delegationId: string;
+  executionId: string;
+  sourceOrgId: string;
+  sourceUserId: string;
+  targetOrgId: string;
+  targetWorkspaceId: string;
+  consentId: string;
+  scopes: string[];
+  status: 'issued' | 'verified' | 'rejected' | 'revoked' | 'expired';
+  reason?: string;
+  timestamp: number;
+}
+
+const crossTenantConsents = new Map<string, CrossTenantConsentRecord>();
+const revokedCrossTenantDelegations = new Set<string>();
+const crossTenantAuditLog: CrossTenantAuditRecord[] = [];
+
+function recordCrossTenantAudit(entry: Omit<CrossTenantAuditRecord, 'auditId' | 'timestamp'>): void {
+  crossTenantAuditLog.push({
+    ...entry,
+    auditId: crypto.randomUUID(),
+    timestamp: Date.now(),
+  });
+  if (crossTenantAuditLog.length > 500) {
+    crossTenantAuditLog.splice(0, crossTenantAuditLog.length - 500);
+  }
+}
+
+// 1. Receiving organization grants explicit consent for a source organization
+fastify.post(
+  '/api/v1/agent/cross-tenant/consents',
+  { preHandler: authenticateAndInjectS2S },
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const ext = (request as any).externalContext as { userId: string; orgId: string };
+    const body = (request.body || {}) as {
+      granteeOrgId?: string;
+      targetWorkspaceId?: string;
+      allowedScopes?: string[];
+      ttlSeconds?: number;
+    };
+
+    if (!ext?.orgId || !ext?.userId) {
+      return reply.status(401).send({ error: 'Authenticated organization context required' });
+    }
+    if (!body.granteeOrgId || !body.targetWorkspaceId || !Array.isArray(body.allowedScopes) || body.allowedScopes.length === 0) {
+      return reply.status(400).send({
+        error: 'granteeOrgId, targetWorkspaceId, and non-empty allowedScopes are required',
+      });
+    }
+    if (body.granteeOrgId === ext.orgId) {
+      return reply.status(400).send({ error: 'granteeOrgId must differ from grantor orgId' });
+    }
+
+    const ttlMs = Math.min(86_400_000, Math.max(30_000, (body.ttlSeconds ?? 3600) * 1000));
+    const now = Date.now();
+    const consent: CrossTenantConsentRecord = {
+      consentId: crypto.randomUUID(),
+      grantorOrgId: ext.orgId,
+      granteeOrgId: body.granteeOrgId,
+      targetWorkspaceId: body.targetWorkspaceId,
+      allowedScopes: Array.from(new Set(body.allowedScopes.filter((s) => typeof s === 'string' && s.trim().length > 0))),
+      grantedByUserId: ext.userId,
+      expiresAt: now + ttlMs,
+      createdAt: now,
+    };
+    crossTenantConsents.set(consent.consentId, consent);
+    return reply.status(201).send(consent);
+  }
+);
+
+// 2. Receiving organization revokes an existing consent
+fastify.post(
+  '/api/v1/agent/cross-tenant/consents/:consentId/revoke',
+  { preHandler: authenticateAndInjectS2S },
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const ext = (request as any).externalContext as { userId: string; orgId: string };
+    const { consentId } = request.params as { consentId: string };
+    const consent = crossTenantConsents.get(consentId);
+    if (!consent) {
+      return reply.status(404).send({ error: 'Consent grant not found' });
+    }
+    if (consent.grantorOrgId !== ext.orgId) {
+      return reply.status(403).send({ error: 'Only the grantor organization may revoke consent' });
+    }
+    consent.revokedAt = Date.now();
+    return reply.send({ revoked: true, consentId, revokedAt: consent.revokedAt });
+  }
+);
+
+// 3. Delegating organization requests a short-lived, scope-restricted cross-tenant token
+fastify.post(
+  '/api/v1/agent/cross-tenant/delegations',
+  { preHandler: authenticateAndInjectS2S },
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const ext = (request as any).externalContext as { userId: string; orgId: string };
+    const body = (request.body || {}) as {
+      targetOrgId?: string;
+      targetWorkspaceId?: string;
+      consentId?: string;
+      requestedScopes?: string[];
+      purpose?: string;
+      ttlSeconds?: number;
+    };
+
+    if (!body.targetOrgId || !body.targetWorkspaceId || !body.consentId || !Array.isArray(body.requestedScopes) || body.requestedScopes.length === 0) {
+      return reply.status(400).send({
+        error: 'targetOrgId, targetWorkspaceId, consentId, and requestedScopes are required',
+      });
+    }
+
+    const consent = crossTenantConsents.get(body.consentId);
+    const executionId = crypto.randomUUID();
+    const delegationId = crypto.randomUUID();
+
+    if (!consent) {
+      recordCrossTenantAudit({
+        delegationId,
+        executionId,
+        sourceOrgId: ext.orgId,
+        sourceUserId: ext.userId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: body.consentId,
+        scopes: body.requestedScopes,
+        status: 'rejected',
+        reason: 'Missing consent grant',
+      });
+      return reply.status(403).send({ error: 'Cross-tenant delegation requires valid receiving-tenant consent' });
+    }
+
+    if (consent.revokedAt) {
+      recordCrossTenantAudit({
+        delegationId,
+        executionId,
+        sourceOrgId: ext.orgId,
+        sourceUserId: ext.userId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: body.consentId,
+        scopes: body.requestedScopes,
+        status: 'revoked',
+        reason: 'Consent grant has been revoked',
+      });
+      return reply.status(403).send({ error: 'Cross-tenant consent has been revoked' });
+    }
+
+    if (Date.now() > consent.expiresAt) {
+      recordCrossTenantAudit({
+        delegationId,
+        executionId,
+        sourceOrgId: ext.orgId,
+        sourceUserId: ext.userId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: body.consentId,
+        scopes: body.requestedScopes,
+        status: 'expired',
+        reason: 'Consent grant expired',
+      });
+      return reply.status(403).send({ error: 'Cross-tenant consent has expired' });
+    }
+
+    if (
+      consent.grantorOrgId !== body.targetOrgId ||
+      consent.granteeOrgId !== ext.orgId ||
+      consent.targetWorkspaceId !== body.targetWorkspaceId
+    ) {
+      recordCrossTenantAudit({
+        delegationId,
+        executionId,
+        sourceOrgId: ext.orgId,
+        sourceUserId: ext.userId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: body.consentId,
+        scopes: body.requestedScopes,
+        status: 'rejected',
+        reason: 'Tenant or workspace mismatch with consent grant',
+      });
+      return reply.status(403).send({ error: 'Cross-tenant consent does not authorize this org or workspace' });
+    }
+
+    const disallowed = body.requestedScopes.filter((s) => !consent.allowedScopes.includes(s));
+    if (disallowed.length > 0) {
+      recordCrossTenantAudit({
+        delegationId,
+        executionId,
+        sourceOrgId: ext.orgId,
+        sourceUserId: ext.userId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: body.consentId,
+        scopes: body.requestedScopes,
+        status: 'rejected',
+        reason: `Scope escalation rejected: ${disallowed.join(', ')}`,
+      });
+      return reply.status(403).send({
+        error: `Requested scope(s) exceed consent grant: ${disallowed.join(', ')}`,
+      });
+    }
+
+    const ttlSeconds = Math.min(300, Math.max(15, body.ttlSeconds ?? 120));
+    const token = await gatewayIssuer.mintCrossTenantDelegation(
+      {
+        sourceUserId: ext.userId,
+        sourceOrgId: ext.orgId,
+        targetOrgId: body.targetOrgId,
+        targetWorkspaceId: body.targetWorkspaceId,
+        consentId: consent.consentId,
+        executionId,
+        scopes: body.requestedScopes,
+        delegationId,
+      },
+      'worker-ai',
+      `${ttlSeconds}s`
+    );
+
+    recordCrossTenantAudit({
+      delegationId,
+      executionId,
+      sourceOrgId: ext.orgId,
+      sourceUserId: ext.userId,
+      targetOrgId: body.targetOrgId,
+      targetWorkspaceId: body.targetWorkspaceId,
+      consentId: consent.consentId,
+      scopes: body.requestedScopes,
+      status: 'issued',
+    });
+
+    return reply.send({
+      delegation: token,
+      delegationId,
+      executionId,
+      consentId: consent.consentId,
+      sourceOrgId: ext.orgId,
+      targetOrgId: body.targetOrgId,
+      targetWorkspaceId: body.targetWorkspaceId,
+      scopes: body.requestedScopes,
+      expiresInSeconds: ttlSeconds,
+    });
+  }
+);
+
+// 4. Revoke an individual cross-tenant delegation token by jti
+fastify.post(
+  '/api/v1/agent/cross-tenant/delegations/:delegationId/revoke',
+  { preHandler: authenticateAndInjectS2S },
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const ext = (request as any).externalContext as { userId: string; orgId: string };
+    const { delegationId } = request.params as { delegationId: string };
+    const issued = crossTenantAuditLog.find(
+      (a) => a.delegationId === delegationId && a.status === 'issued'
+    );
+    if (!issued) {
+      return reply.status(404).send({ error: 'Delegation not found' });
+    }
+    if (issued.sourceOrgId !== ext.orgId && issued.targetOrgId !== ext.orgId) {
+      return reply.status(403).send({ error: 'Not authorized to revoke this delegation' });
+    }
+    revokedCrossTenantDelegations.add(delegationId);
+    recordCrossTenantAudit({
+      delegationId,
+      executionId: issued.executionId,
+      sourceOrgId: issued.sourceOrgId,
+      sourceUserId: issued.sourceUserId,
+      targetOrgId: issued.targetOrgId,
+      targetWorkspaceId: issued.targetWorkspaceId,
+      consentId: issued.consentId,
+      scopes: issued.scopes,
+      status: 'revoked',
+      reason: `Revoked by org ${ext.orgId}`,
+    });
+    return reply.send({ revoked: true, delegationId });
+  }
+);
+
+// 5. Check revocation status (called by downstream workers / tests)
+fastify.get(
+  '/api/v1/agent/cross-tenant/status/:delegationId',
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const { delegationId } = request.params as { delegationId: string };
+    const consentId = (request.query as any)?.consentId as string | undefined;
+    const consent = consentId ? crossTenantConsents.get(consentId) : undefined;
+    const revoked =
+      revokedCrossTenantDelegations.has(delegationId) || Boolean(consent?.revokedAt);
+    return reply.send({ delegationId, revoked });
+  }
+);
+
+// 6. Org-scoped audit trail (never exposes raw tokens or unrelated tenants)
+fastify.get(
+  '/api/v1/agent/cross-tenant/audit',
+  { preHandler: authenticateAndInjectS2S },
+  async (request: FastifyRequest, reply: FastifyReply) => {
+    const ext = (request as any).externalContext as { userId: string; orgId: string };
+    const requestedOrgId = (request.query as any)?.orgId as string | undefined;
+    if (requestedOrgId && requestedOrgId !== ext.orgId) {
+      return reply.status(403).send({ error: 'Cannot inspect audit log of another organization' });
+    }
+    const entries = crossTenantAuditLog.filter(
+      (a) => a.sourceOrgId === ext.orgId || a.targetOrgId === ext.orgId
+    );
+    return reply.send({ entries });
   }
 );
 

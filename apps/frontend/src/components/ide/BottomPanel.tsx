@@ -1,9 +1,93 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useLayoutStore } from '../../stores/ide/layoutStore';
 import { cn } from '@/lib/utils';
-import { X } from 'lucide-react';
+import { X, Trash2 } from 'lucide-react';
 import { TerminalPanel } from './terminal/TerminalPanel';
 import { ProblemsPanel } from './ProblemsPanel';
+import { useDebugStore } from '../../stores/ide/debugStore';
+
+function DebugConsoleView() {
+  const status = useDebugStore((s) => s.status);
+  const consoleOutput = useDebugStore((s) => s.consoleOutput);
+  const callFrames = useDebugStore((s) => s.callFrames);
+  const selectedFrameIndex = useDebugStore((s) => s.selectedFrameIndex);
+  const appendConsole = useDebugStore((s) => s.appendConsole);
+  const clearConsole = useDebugStore((s) => s.clearConsole);
+  const [expr, setExpr] = useState('');
+
+  const handleEval = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = expr.trim();
+    if (!trimmed) return;
+    setExpr('');
+    appendConsole({ kind: 'eval', text: `> ${trimmed}\n` });
+    const debugApi = typeof window !== 'undefined' ? (window as any).agApi?.debug : null;
+    if (!debugApi?.evaluate || (status !== 'paused' && status !== 'running')) {
+      appendConsole({ kind: 'stderr', text: 'No active debug session.\n' });
+      return;
+    }
+    try {
+      const frameId = callFrames[selectedFrameIndex]?.callFrameId;
+      const res = await debugApi.evaluate(trimmed, frameId);
+      appendConsole({ kind: 'stdout', text: `${res.value} (${res.type})\n` });
+    } catch (err: any) {
+      appendConsole({ kind: 'stderr', text: `${err?.message || 'Evaluation failed'}\n` });
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full overflow-hidden">
+      <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-border/60 shrink-0 text-[11px] text-muted-foreground">
+        <span>Debug Console ({status})</span>
+        {consoleOutput.length > 0 && (
+          <button
+            type="button"
+            onClick={clearConsole}
+            className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
+            title="Clear Debug Console"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+      <div className="flex-1 overflow-y-auto space-y-0.5 font-mono text-xs">
+        {consoleOutput.length === 0 ? (
+          <div className="text-muted-foreground">
+            {status === 'idle' || status === 'stopped'
+              ? 'Not debugging. Launch a Node.js debug session from Run & Debug.'
+              : 'Debug session active. Output and exceptions will appear here.'}
+          </div>
+        ) : (
+          consoleOutput.map((line, i) => (
+            <div
+              key={i}
+              className={cn(
+                'whitespace-pre-wrap break-words',
+                line.kind === 'stderr' || line.kind === 'exception'
+                  ? 'text-red-400'
+                  : line.kind === 'eval'
+                    ? 'text-[#00f0ff]'
+                    : 'text-zinc-200'
+              )}
+            >
+              {line.text}
+            </div>
+          ))
+        )}
+      </div>
+      <form onSubmit={(e) => void handleEval(e)} className="pt-1.5 mt-1.5 border-t border-border/60 flex gap-2 shrink-0">
+        <span className="text-[#00f0ff] font-mono">&gt;</span>
+        <input
+          type="text"
+          placeholder={status === 'paused' || status === 'running' ? 'Evaluate expression...' : 'Start debugging to evaluate expressions'}
+          value={expr}
+          onChange={(e) => setExpr(e.target.value)}
+          className="flex-1 bg-transparent outline-none text-xs font-mono text-foreground"
+        />
+      </form>
+    </div>
+  );
+}
 
 export function BottomPanel() {
   const activeTab = useLayoutStore((state) => state.bottomPanelActiveTab);
@@ -78,7 +162,7 @@ export function BottomPanel() {
         {activeTab === 'terminal' && <TerminalPanel />}
         {activeTab === 'problems' && <ProblemsPanel />}
         {activeTab === 'output' && <div className="text-muted-foreground">[IDE] Initialized</div>}
-        {activeTab === 'debug' && <div className="text-muted-foreground">Not debugging.</div>}
+        {activeTab === 'debug' && <DebugConsoleView />}
       </div>
     </div>
   );

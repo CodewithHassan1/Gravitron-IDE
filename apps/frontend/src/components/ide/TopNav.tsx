@@ -228,13 +228,6 @@ export function TopNav() {
                 </span>
               )}
             </span>
-            {isAuthenticated && (
-              <span className="hidden xl:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-zinc-900 text-[#00f0ff] border border-zinc-800 shrink-0">
-                {entitlementsLoading
-                  ? '...'
-                  : entitlements?.plan || (entitlementsError ? 'ERR' : 'SYNC')}
-              </span>
-            )}
             <ChevronDown className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
           </button>
 
@@ -271,42 +264,22 @@ export function TopNav() {
                   </div>
                 </div>
 
-                {/* Session & Subscription Distinction */}
+                {/* Gravitron Account Identity Status (distinct from external AI providers) */}
                 <div className="mt-2.5 flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-background/80 border border-border/60">
-                  <span className="text-[11px] text-muted-foreground">Gravitron Plan</span>
-                  {!isAuthenticated ? (
-                    <span className="text-[11px] text-muted-foreground">Sign in required</span>
-                  ) : entitlementsLoading ? (
-                    <span className="text-[11px] text-zinc-400">Verifying...</span>
-                  ) : entitlements ? (
-                    <span className="inline-flex items-center gap-1 font-mono font-semibold text-[11px] text-[#00f0ff]">
+                  <span className="text-[11px] text-muted-foreground">Gravitron Account</span>
+                  {isAuthenticated ? (
+                    <span className="inline-flex items-center gap-1 font-mono font-semibold text-[11px] text-emerald-400">
                       <ShieldCheck className="w-3.5 h-3.5" />
-                      {entitlements.plan} · {entitlements.subscriptionStatus}
+                      Signed In
                     </span>
                   ) : (
-                    <span
-                      className="inline-flex items-center gap-1 text-[11px] text-amber-400"
-                      title={entitlementsError || 'Plan unavailable'}
-                    >
-                      <AlertCircle className="w-3.5 h-3.5" />
-                      Unverified
-                    </span>
+                    <span className="text-[11px] text-muted-foreground">Sign in required</span>
                   )}
                 </div>
               </div>
 
               {/* Menu Actions */}
               <div className="flex flex-col gap-0.5">
-                <Link
-                  href="/dashboard/settings"
-                  role="menuitem"
-                  onClick={() => setAccountMenuOpen(false)}
-                  className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-foreground hover:bg-muted transition-colors"
-                >
-                  <CreditCard className="w-3.5 h-3.5 text-muted-foreground" />
-                  <span>Manage Subscription &amp; Account</span>
-                </Link>
-
                 <button
                   type="button"
                   role="menuitem"
@@ -314,7 +287,7 @@ export function TopNav() {
                   className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-foreground hover:bg-muted transition-colors text-left"
                 >
                   <KeyRound className="w-3.5 h-3.5 text-muted-foreground" />
-                  <span>AI Providers &amp; BYOK Credentials</span>
+                  <span>AI Provider Connections</span>
                 </button>
 
                 <Link

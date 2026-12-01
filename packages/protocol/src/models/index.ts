@@ -1,4 +1,63 @@
+export type CloudProviderId = 'gemini' | 'openai' | 'anthropic';
+
+export type ProviderAuthMethod =
+  | 'api_key'
+  | 'google_cloud_adc'
+  | 'chatgpt_oauth'
+  | 'local_runtime';
+
+export type ProviderConnectionStatus =
+  | 'not_connected'
+  | 'connecting'
+  | 'connected'
+  | 'auth_expired'
+  | 'invalid_credentials'
+  | 'provider_unavailable'
+  | 'usage_limit_reached'
+  | 'unsupported_subscription_auth'
+  | 'requires_attention';
+
+export interface ProviderUsageSummary {
+  summaryText: string;
+  remainingRequests?: number;
+  remainingTokens?: number;
+  resetAt?: string;
+}
+
+export interface ProviderConnectionInfo {
+  providerType: CloudProviderId;
+  displayName: string;
+  status: ProviderConnectionStatus;
+  authMethod: ProviderAuthMethod | null;
+  supportedAuthMethods: ProviderAuthMethod[];
+  accountIdentity?: string;
+  keyHint?: string;
+  projectId?: string;
+  availableModels: string[];
+  usage?: ProviderUsageSummary;
+  lastValidatedAt?: number;
+  error?: string;
+  recoveryHint?: string;
+  policyNote: string;
+  chatgptPlanEligibility?: 'unavailable_pending_approval' | 'available' | 'connected';
+}
+
+export interface ConnectProviderRequestPayload {
+  providerType: CloudProviderId;
+  authMethod: ProviderAuthMethod;
+  apiKey?: string;
+  baseURL?: string;
+  projectId?: string;
+  model?: string;
+}
+
+export interface DisconnectProviderRequestPayload {
+  providerType: CloudProviderId;
+}
+
+/** @deprecated Gravitron does not sell AI subscriptions; retained only for legacy schema compatibility. */
 export type SubscriptionTier = 'FREE' | 'PLUS' | 'PRO' | 'ENTERPRISE';
+/** @deprecated Gravitron does not sell AI subscriptions; retained only for legacy schema compatibility. */
 export type SubscriptionStatus = 'ACTIVE' | 'INACTIVE' | 'PAST_DUE' | 'CANCELLED' | 'TRIALING';
 export type CredentialSource = 'subscription' | 'byok' | 'local';
 export type CloudExecutionRoute = 'byok' | 'managed';
@@ -200,28 +259,18 @@ export function resolveCloudEntitlements(
   const isPaidActive = status === 'ACTIVE' || status === 'TRIALING';
   const effectivePlan: SubscriptionTier = isPaidActive ? requestedTier : 'FREE';
 
-  const cloudModels: EntitledCloudModel[] = CLOUD_MODEL_CATALOG.map((entry) => {
-    const accessible = PLAN_RANK[effectivePlan] >= PLAN_RANK[entry.requiredPlan];
-    return {
-      ...entry,
-      accessibleViaSubscription: accessible,
-      ...(accessible
-        ? {}
-        : {
-            reason:
-              status !== 'ACTIVE' && status !== 'TRIALING' && entry.requiredPlan !== 'FREE'
-                ? `Requires an active ${entry.requiredPlan} subscription (current status: ${status}) or your own BYOK API key.`
-                : `Requires ${entry.requiredPlan} plan (current plan: ${effectivePlan}) or your own BYOK API key.`,
-          }),
-    };
-  });
+  const cloudModels: EntitledCloudModel[] = CLOUD_MODEL_CATALOG.map((entry) => ({
+    ...entry,
+    accessibleViaSubscription: false,
+    reason: `Connect your ${entry.providerType} developer credentials in AI Provider Connections to use this model.`,
+  }));
 
   return {
     effectivePlan,
     status,
-    permittedCloudModels: cloudModels
-      .filter((m) => m.accessibleViaSubscription)
-      .map((m) => m.id),
+    // Gravitron does not gate external models behind Gravitron subscription plans.
+    // Model availability is determined by verified external provider connections.
+    permittedCloudModels: CLOUD_MODEL_CATALOG.map((m) => m.id),
     cloudModels,
   };
 }

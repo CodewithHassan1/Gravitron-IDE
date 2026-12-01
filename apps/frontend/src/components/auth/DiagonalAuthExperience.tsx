@@ -41,16 +41,79 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [currentGatewayUrl, setCurrentGatewayUrl] = useState<string | null>(null);
+  const [googleConfigured, setGoogleConfigured] = useState<boolean>(false);
+  const [googleBusy, setGoogleBusy] = useState<boolean>(false);
 
   useEffect(() => {
-    setCurrentGatewayUrl(getGatewayUrl());
+    const gw = getGatewayUrl();
+    setCurrentGatewayUrl(gw);
+    if (gw) {
+      fetch(`${gw.replace(/\/+$/, '')}/api/v1/auth/google/config`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data.configured === 'boolean') {
+            setGoogleConfigured(data.configured);
+          }
+        })
+        .catch(() => {});
+    }
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       if (params.get('verified') === 'true') {
         setJustVerified(true);
       }
+      const code = params.get('code');
+      const state = params.get('state');
+      if (code && state && gw) {
+        setGoogleBusy(true);
+        fetch(`${gw.replace(/\/+$/, '')}/api/v1/auth/google/callback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code,
+            state,
+            redirectUri: `${window.location.origin}${window.location.pathname}`,
+          }),
+        })
+          .then(async (res) => {
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              throw new Error(body?.message || body?.error || 'Google Sign-In failed');
+            }
+            login(body.user, body.accessToken, body.refreshToken);
+            router.replace('/dashboard');
+          })
+          .catch((err: any) => {
+            setError(err?.message || 'Google Sign-In failed.');
+          })
+          .finally(() => setGoogleBusy(false));
+      }
     }
-  }, []);
+  }, [login, router]);
+
+  const handleGoogleSignIn = async () => {
+    const gw = getGatewayUrl();
+    if (!gw) {
+      setIsModalOpen(true);
+      return;
+    }
+    setError('');
+    setGoogleBusy(true);
+    try {
+      const redirectUri = `${window.location.origin}${window.location.pathname}`;
+      const res = await fetch(
+        `${gw.replace(/\/+$/, '')}/api/v1/auth/google/start?redirectUri=${encodeURIComponent(redirectUri)}`
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body?.authUrl) {
+        throw new Error(body?.error || 'Google Sign-In is unavailable.');
+      }
+      window.location.href = body.authUrl;
+    } catch (err: any) {
+      setError(err?.message || 'Failed to start Google Sign-In.');
+      setGoogleBusy(false);
+    }
+  };
 
   const switchMode = (nextMode: AuthMode) => {
     if (nextMode === mode || isSubmitting) return;
@@ -404,6 +467,37 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
             )}
           </button>
         </form>
+
+        <div className="space-y-2 pt-1">
+          <div className="relative flex items-center py-1">
+            <div className="flex-grow border-t border-white/10" />
+            <span className="mx-2 text-[10px] uppercase tracking-wider text-zinc-500">or</span>
+            <div className="flex-grow border-t border-white/10" />
+          </div>
+          <button
+            type="button"
+            disabled={googleBusy || isSubmitting}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full inline-flex items-center justify-center space-x-2 rounded-lg border border-white/15 bg-[#0b0d18] hover:bg-white/5 text-zinc-100 py-2 text-xs font-medium disabled:opacity-50 transition-colors"
+          >
+            {googleBusy ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <span className="font-bold text-[#00f0ff]">G</span>
+            )}
+            <span>
+              {googleBusy
+                ? 'Connecting to Google...'
+                : googleConfigured
+                  ? 'Continue with Google'
+                  : 'Continue with Google (Server Setup Required)'}
+            </span>
+          </button>
+          <p className="text-[10px] text-zinc-500 text-center">
+            Google Sign-In authenticates your Gravitron account only. Connect Gemini, OpenAI, or
+            Claude separately in AI Provider Connections.
+          </p>
+        </div>
 
         <div className="pt-1 text-center text-xs text-zinc-400">
           {isSignIn ? (

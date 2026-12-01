@@ -159,6 +159,7 @@ export function AIChatPanel() {
     plan,
     displayMessages,
     specialistActivities,
+    orchestrationRun,
     commandExecutions,
     commandExecutionOrder,
     processEvent,
@@ -181,20 +182,24 @@ export function AIChatPanel() {
   const workspaceTree = useWorkspaceTreeStore((s) => s.tree);
 
   const [agentManager, setAgentManager] = useState<AgentManager | null>(null);
-  const entitlements = useModelStore((s) => s.entitlements);
-  const entitlementsLoading = useModelStore((s) => s.entitlementsLoading);
-  const entitlementsError = useModelStore((s) => s.entitlementsError);
-  const fetchEntitlements = useModelStore((s) => s.fetchEntitlements);
+  const providerConnections = useModelStore((s) => s.providerConnections);
+  const refreshProviderConnections = useModelStore((s) => s.refreshProviderConnections);
+  const syncActiveUser = useModelStore((s) => s.syncActiveUser);
   const localSnapshot = useModelStore((s) => s.localSnapshot);
   const refreshLocalModels = useModelStore((s) => s.refreshLocalModels);
   const setMarketplaceOpen = useModelStore((s) => s.setMarketplaceOpen);
   const accessToken = useAuthStore((s) => s.accessToken);
+  const authUserId = useAuthStore((s) => s.user?.id || null);
 
   useEffect(() => {
-    if (accessToken) {
-      void fetchEntitlements(accessToken);
+    void syncActiveUser(authUserId);
+  }, [authUserId, syncActiveUser]);
+
+  useEffect(() => {
+    if (agentManager?.isAvailable()) {
+      void refreshProviderConnections();
     }
-  }, [accessToken, fetchEntitlements]);
+  }, [agentManager, refreshProviderConnections]);
 
   useEffect(() => {
     if (modelManager.isAvailable()) {
@@ -202,6 +207,7 @@ export function AIChatPanel() {
     }
   }, [refreshLocalModels]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('default');
+  const [multiAgentMode, setMultiAgentMode] = useState<boolean>(false);
 
   const [selectedProvider, setSelectedProvider] =
     useState<AgentProtocol.SupportedProviderType>('gemini');
@@ -434,33 +440,46 @@ export function AIChatPanel() {
         }
       } else {
         const providerEntry = providerConfig?.providers.find((p) => p.type === selectedProvider);
-        const hasByok = Boolean(providerEntry?.isConfigured);
-        const isEntitled = entitlements
-          ? entitlements.permittedCloudModels.includes(selectedModel)
-          : false;
+        const connInfo = providerConnections.find((c) => c.providerType === selectedProvider);
+        const hasByok = Boolean(providerEntry?.isConfigured || connInfo?.status === 'connected');
 
         if (!hasByok) {
           throw new Error(
-            `${selectedProvider.toUpperCase()} (${selectedModel}) uses BYOK (Bring Your Own Key) on desktop${
-              isEntitled && entitlements ? ` and is permitted on your ${entitlements.plan} plan` : ''
-            }, but no ${selectedProvider} API key is configured on this computer. Add your API key in AI Settings -> Providers & Credentials, or select a Local Offline Model.`
+            `${selectedProvider.toUpperCase()} (${selectedModel}) is not connected. Open AI Provider Connections in Settings and connect your ${selectedProvider} developer API key, or select an installed Local Offline Model.`
           );
         }
-        if (entitlements && !isEntitled && !hasByok) {
+        if (
+          connInfo?.status === 'invalid_credentials' ||
+          connInfo?.status === 'auth_expired' ||
+          connInfo?.status === 'unsupported_subscription_auth'
+        ) {
           throw new Error(
-            `Model "${selectedModel}" requires a higher Gravitron subscription (${entitlements.plan} plan active) or your own BYOK API key in Provider Settings.`
+            `${connInfo.displayName} connection status is "${connInfo.status}": ${connInfo.error || 'Reconnect your provider credentials in AI Provider Connections.'}`
           );
         }
       }
-      await agentManager.startAgent(
-        wsId,
-        useAgentStore.getState().activeConversationId || crypto.randomUUID(),
-        prompt,
-        selectedProvider,
-        {},
-        selectedModel,
-        priorMessages.length > 0 ? { priorMessages } : undefined
-      );
+      const convId = useAgentStore.getState().activeConversationId || crypto.randomUUID();
+      if (multiAgentMode) {
+        await agentManager.startOrchestration({
+          workspaceId: wsId,
+          conversationId: convId,
+          prompt,
+          providerType: selectedProvider,
+          providerConfig: {},
+          model: selectedModel,
+          options: priorMessages.length > 0 ? { priorMessages } : undefined,
+        });
+      } else {
+        await agentManager.startAgent(
+          wsId,
+          convId,
+          prompt,
+          selectedProvider,
+          {},
+          selectedModel,
+          priorMessages.length > 0 ? { priorMessages } : undefined
+        );
+      }
     } catch (e: any) {
       const msg = e?.message || 'Failed to start agent task.';
       console.warn('[AIChatPanel] startAgent failed:', msg);
@@ -470,6 +489,15 @@ export function AIChatPanel() {
   };
 
   const handleCancel = () => {
+    if (
+      orchestrationRun &&
+      agentManager?.isAvailable() &&
+      !['completed', 'failed', 'cancelled', 'paused'].includes(orchestrationRun.phase)
+    ) {
+      void agentManager.cancelOrchestration(orchestrationRun.runId, true);
+      showToast('Orchestration paused (resumable from Planning view).');
+      return;
+    }
     if (agentId && agentManager && agentManager.isAvailable()) {
       agentManager.cancelAgent(agentId);
       showToast('Agent stopped.');
@@ -1606,24 +1634,9 @@ export function AIChatPanel() {
                       <span className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Select AI Model
                       </span>
-                      {entitlementsLoading ? (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-semibold">
-                          Verifying plan...
-                        </span>
-                      ) : entitlements ? (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-primary/15 text-primary font-semibold">
-                          {entitlements.plan} Plan
-                        </span>
-                      ) : entitlementsError ? (
-                        <button
-                          type="button"
-                          onClick={() => accessToken && void fetchEntitlements(accessToken)}
-                          className="text-[9px] px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 font-semibold"
-                          title={entitlementsError}
-                        >
-                          Plan Unverified · Retry
-                        </button>
-                      ) : null}
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-medium">
+                        {providerConnections.filter((c) => c.status === 'connected').length}/3 Cloud Connected
+                      </span>
                     </div>
 
                     {/* Local Offline Models */}
@@ -1702,23 +1715,30 @@ export function AIChatPanel() {
                         { key: 'openai', label: 'OpenAI' },
                       ] as const
                     ).map(({ key, label }) => {
+                      const conn = providerConnections.find((c) => c.providerType === key);
                       const hasByok = Boolean(
-                        providerConfig?.providers.find((p) => p.type === key)?.isConfigured
+                        conn?.status === 'connected' ||
+                          providerConfig?.providers.find((p) => p.type === key)?.isConfigured
                       );
+                      const modelsToShow =
+                        conn?.status === 'connected' && conn.availableModels.length > 0
+                          ? conn.availableModels.slice(0, 8)
+                          : DEFAULT_MODELS[key];
                       return (
                         <div key={key} className="space-y-0.5 pt-1 border-t border-zinc-800">
                           <div className="px-2 py-0.5 text-[10px] text-zinc-400 font-semibold flex items-center justify-between">
                             <span>{label}</span>
-                            {hasByok && (
-                              <span className="text-[9px] px-1 rounded bg-sky-950/60 text-sky-300 border border-sky-800/50">
-                                BYOK
+                            {hasByok ? (
+                              <span className="text-[9px] px-1 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50">
+                                Connected
+                              </span>
+                            ) : (
+                              <span className="text-[9px] px-1 rounded bg-zinc-900 text-zinc-500 border border-zinc-800">
+                                Not connected
                               </span>
                             )}
                           </div>
-                          {DEFAULT_MODELS[key].map((m) => {
-                            const entitled = entitlements
-                              ? entitlements.permittedCloudModels.includes(m)
-                              : false;
+                          {modelsToShow.map((m) => {
                             const executableReady = hasByok;
                             const isSelected =
                               selectedProvider === key && selectedModel === m;
@@ -1737,10 +1757,8 @@ export function AIChatPanel() {
                                 }}
                                 title={
                                   executableReady
-                                    ? `Ready via configured ${label} BYOK API key`
-                                    : entitled
-                                      ? `Permitted on your ${entitlements?.plan} plan, but requires a ${label} BYOK API key`
-                                      : 'Requires higher subscription plan or your own BYOK API key in Provider Settings'
+                                    ? `Ready via verified ${label} connection`
+                                    : `${label} is not connected. Connect your ${label} developer API key in AI Provider Connections.`
                                 }
                                 className={cn(
                                   'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
@@ -1754,25 +1772,9 @@ export function AIChatPanel() {
                                 <span className="truncate">{MODEL_FRIENDLY_NAMES[m] || m}</span>
                                 <span className="flex items-center space-x-1 shrink-0">
                                   {!executableReady && (
-                                    <span
-                                      className={cn(
-                                        'inline-flex items-center space-x-0.5 text-[9px] px-1 py-0.2 rounded border',
-                                        entitled
-                                          ? 'bg-sky-950/60 text-sky-300 border-sky-800/50'
-                                          : 'bg-amber-950/60 text-amber-300 border-amber-800/50'
-                                      )}
-                                    >
-                                      {entitled ? (
-                                        <>
-                                          <KeyRound className="w-2.5 h-2.5" />
-                                          <span>BYOK Key</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Lock className="w-2.5 h-2.5" />
-                                          <span>Plan / BYOK</span>
-                                        </>
-                                      )}
+                                    <span className="inline-flex items-center space-x-0.5 text-[9px] px-1 py-0.2 rounded border bg-zinc-900 text-zinc-400 border-zinc-700">
+                                      <KeyRound className="w-2.5 h-2.5" />
+                                      <span>Connect</span>
                                     </span>
                                   )}
                                   {isSelected && <Check className="w-3 h-3 text-primary" />}
@@ -1815,6 +1817,20 @@ export function AIChatPanel() {
                   </div>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={() => setMultiAgentMode((v) => !v)}
+                title="Multi-Agent Autonomous Orchestration (Architect, Researcher, Developer, Tester)"
+                className={cn(
+                  'px-2 py-1 rounded-full text-[10px] font-medium border transition-colors shrink-0',
+                  multiAgentMode
+                    ? 'bg-primary/20 text-primary border-primary/40'
+                    : 'bg-zinc-900/70 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                )}
+              >
+                {multiAgentMode ? 'Multi-Agent: ON' : 'Multi-Agent'}
+              </button>
             </div>
 
             {/* Circular Send / Cancel Button */}

@@ -135,6 +135,9 @@ interface AgentStateStore {
   displayMessages: AgentProtocol.DisplayMessage[];
   pendingApproval: AgentProtocol.AgentSnapshot['pendingApproval'] | null;
   specialistActivities: AgentProtocol.SpecialistDelegationPayload[];
+  orchestrationRun: AgentProtocol.OrchestrationRunState | null;
+  routingDecisions: AgentProtocol.RoutingDecision[];
+  interAgentMessages: AgentProtocol.InterAgentMessage[];
   commandExecutions: Record<string, AgentProtocol.ActiveCommandExecutionSnapshot>;
   commandExecutionOrder: string[];
   lastSequence: number;
@@ -215,6 +218,9 @@ function applyEventToSnapshotState(
     displayMessages: AgentProtocol.DisplayMessage[];
     pendingApproval?: AgentProtocol.AgentSnapshot['pendingApproval'] | null;
     specialistActivities: AgentProtocol.SpecialistDelegationPayload[];
+    orchestrationRun?: AgentProtocol.OrchestrationRunState | null;
+    routingDecisions?: AgentProtocol.RoutingDecision[];
+    interAgentMessages?: AgentProtocol.InterAgentMessage[];
     commandExecutions: Record<string, AgentProtocol.ActiveCommandExecutionSnapshot>;
     commandExecutionOrder: string[];
     lastSequence: number;
@@ -370,6 +376,45 @@ function applyEventToSnapshotState(
       updates.specialistActivities = currentActivities;
       break;
     }
+
+    case AgentProtocol.AgentEventType.OrchestrationUpdated: {
+      const payload = event.payload as AgentProtocol.OrchestrationUpdatedEvent;
+      if (payload?.run) {
+        updates.orchestrationRun = payload.run;
+        if (payload.run.phase === 'completed') {
+          updates.state = AgentProtocol.AgentState.Completed;
+          updates.statusReason = 'Multi-agent orchestration completed';
+        } else if (payload.run.phase === 'failed') {
+          updates.state = AgentProtocol.AgentState.Failed;
+          updates.lastError = payload.run.error || 'Orchestration failed';
+        } else if (payload.run.phase === 'cancelled') {
+          updates.state = AgentProtocol.AgentState.Cancelled;
+        } else if (payload.run.phase === 'paused') {
+          updates.state = AgentProtocol.AgentState.Idle;
+          updates.statusReason = 'Orchestration paused (resumable)';
+        } else {
+          updates.state = AgentProtocol.AgentState.ExecutingTool;
+          updates.statusReason = `Orchestrator: ${payload.run.phase}`;
+        }
+      }
+      break;
+    }
+
+    case AgentProtocol.AgentEventType.RoutingDecisionMade: {
+      const payload = event.payload as AgentProtocol.RoutingDecisionMadeEvent;
+      if (payload?.decision) {
+        updates.routingDecisions = [...(target.routingDecisions || []), payload.decision];
+      }
+      break;
+    }
+
+    case AgentProtocol.AgentEventType.InterAgentMessageSent: {
+      const payload = event.payload as AgentProtocol.InterAgentMessageSentEvent;
+      if (payload?.message) {
+        updates.interAgentMessages = [...(target.interAgentMessages || []), payload.message];
+      }
+      break;
+    }
   }
 
   return updates;
@@ -392,6 +437,9 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   displayMessages: [],
   pendingApproval: null,
   specialistActivities: [],
+  orchestrationRun: null,
+  routingDecisions: [],
+  interAgentMessages: [],
   commandExecutions: {},
   commandExecutionOrder: [],
   lastSequence: 0,

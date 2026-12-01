@@ -148,6 +148,14 @@ export class AgentRuntime {
     return session.getSnapshot();
   }
 
+  public registerSession(session: AgentSession): void {
+    this.sessions.set(session.id, session);
+  }
+
+  public unregisterSession(agentId: string): void {
+    this.sessions.delete(agentId);
+  }
+
   public startAgent(
     workspaceId: string,
     conversationId: string,

@@ -1,14 +1,22 @@
 import Fastify from 'fastify';
 import { fastifyConnectPlugin } from '@connectrpc/connect-fastify';
 import routes from './server';
-import { initKeys, getJWKS } from './services/jwt';
+import { initKeys, getJWKS, issueAccessToken, generateRefreshToken, generateJTI } from './services/jwt';
 import { validateConfig } from '@ag/config';
 import { AGLogger } from '@ag/logger';
 import { db } from '@ag/database';
+import { SessionManager } from '@ag/cache';
 import { createLocalJWKSet, importSPKI, jwtVerify } from 'jose';
+import Redis from 'ioredis';
+import crypto from 'crypto';
+import { OIDCClient } from './services/oidc';
 
 const config = validateConfig(process.env);
 const logger = new AGLogger('auth-service', '1.0.0');
+const redis = new Redis(config.REDIS_URL);
+const googleOidc = new OIDCClient();
+const authIssuer = process.env.AUTH_ISSUER || 'https://auth.ag-ide.local';
+const authAudience = process.env.AUTH_AUDIENCE || 'ag-ide-platform';
 
 const fastify = Fastify({
   logger: false,
@@ -119,6 +127,347 @@ fastify.get('/api/v1/auth/entitlements', async (request, reply) => {
     maxAgentTokens: Number(quota?.max_agent_tokens ?? 100000),
     tokensUsed: Number(quota?.tokens_used ?? 0),
     resetAt: quota?.reset_at ? new Date(quota.reset_at).toISOString() : undefined,
+  };
+});
+
+// ---------------------------------------------------------------------------
+// Google OAuth/OIDC for Gravitron Account Identity (Sign-In, Register, Link)
+// Note: Authenticates Gravitron account ONLY — never grants Gemini API access.
+// ---------------------------------------------------------------------------
+
+async function extractAuthenticatedUser(request: any): Promise<{ userId: string; orgId: string } | null> {
+  const s2sHeader = request.headers.authorization;
+  const userHeader = request.headers['x-external-authorization'] as string | undefined;
+  const internalPubPem = (process.env.INTERNAL_PUBLIC_KEY || '').replace(/\\n/g, '\n').trim();
+
+  if (internalPubPem && s2sHeader?.startsWith('Bearer ')) {
+    try {
+      const pubKey = await importSPKI(internalPubPem, 'ES256');
+      const { payload } = await jwtVerify(s2sHeader.slice(7), pubKey, {
+        issuer: 'ag-internal-gateway',
+        audience: 'internal-services',
+      });
+      if (payload.purpose === 's2s' && payload.user_id) {
+        return { userId: String(payload.user_id), orgId: String(payload.org_id || '') };
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const rawBearer = userHeader?.startsWith('Bearer ')
+    ? userHeader.slice(7)
+    : s2sHeader?.startsWith('Bearer ')
+      ? s2sHeader.slice(7)
+      : '';
+  if (rawBearer) {
+    try {
+      const jwks = createLocalJWKSet(getJWKS() as any);
+      const { payload } = await jwtVerify(rawBearer, jwks, {
+        issuer: authIssuer,
+        audience: authAudience,
+      });
+      if (payload.sub) {
+        return { userId: String(payload.sub), orgId: String(payload.org_id || '') };
+      }
+    } catch {
+      // invalid
+    }
+  }
+  return null;
+}
+
+async function issueSessionTokensForUser(user: {
+  id: string;
+  email: string;
+  role: string;
+  display_name: string | null;
+}) {
+  const member = await db
+    .selectFrom('organization_members')
+    .where('user_id', '=', user.id)
+    .select(['organization_id'])
+    .executeTakeFirst();
+  const orgId = member?.organization_id || '00000000-0000-0000-0000-000000000000';
+  const sessionId = crypto.randomUUID();
+  const jti = generateJTI();
+  const now = Math.floor(Date.now() / 1000);
+
+  const accessToken = await issueAccessToken({
+    iss: authIssuer,
+    aud: authAudience,
+    iat: now,
+    exp: now + 900,
+    jti,
+    sid: sessionId,
+    sub: user.id,
+    org_id: orgId,
+    roles: [user.role],
+    email: user.email,
+    display_name: user.display_name || undefined,
+  } as any);
+
+  const opaqueToken = generateRefreshToken();
+  const compoundRefreshToken = `${sessionId}:${opaqueToken}`;
+  const refreshHash = crypto.createHash('sha256').update(compoundRefreshToken).digest('hex');
+
+  await SessionManager.createSession(sessionId, {
+    user_id: user.id,
+    org_id: orgId,
+    current_jti: refreshHash,
+    expires_at: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+
+  return {
+    accessToken,
+    refreshToken: compoundRefreshToken,
+    sessionId,
+    user: {
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name || user.email.split('@')[0],
+      orgId,
+    },
+  };
+}
+
+fastify.get('/api/v1/auth/google/config', async () => {
+  return {
+    configured: googleOidc.isConfigured(),
+    scopes: ['openid', 'email', 'profile'],
+    note: 'Google Sign-In authenticates your Gravitron account only. It does not connect Gemini API or any external AI subscription.',
+  };
+});
+
+fastify.get('/api/v1/auth/google/start', async (request, reply) => {
+  if (!googleOidc.isConfigured()) {
+    return reply.status(503).send({
+      error:
+        'Google Sign-In is not configured on this Auth server (missing GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET). Use email/password sign-in or configure Google OAuth credentials.',
+    });
+  }
+  const query = (request.query || {}) as { redirectUri?: string; redirect?: string };
+  const state = crypto.randomBytes(24).toString('base64url');
+  const { codeVerifier, codeChallenge } = OIDCClient.createPkcePair();
+  await redis.set(
+    `oauth:google:state:${state}`,
+    JSON.stringify({ codeVerifier, redirectUri: query.redirectUri }),
+    'EX',
+    600
+  );
+  const authUrl = googleOidc.buildAuthorizationUrl({
+    state,
+    codeChallenge,
+    redirectUri: query.redirectUri,
+  });
+  if (query.redirect === '1') {
+    return reply.redirect(authUrl);
+  }
+  return reply.send({ authUrl, state });
+});
+
+fastify.post('/api/v1/auth/google/callback', async (request, reply) => {
+  const body = (request.body || {}) as {
+    code?: string;
+    state?: string;
+    redirectUri?: string;
+    idToken?: string;
+    linkConfirmed?: boolean;
+  };
+
+  try {
+    let profile;
+    if (body.idToken) {
+      profile = await googleOidc.verifyIdToken(body.idToken);
+    } else if (body.code && body.state) {
+      const rawState = await redis.get(`oauth:google:state:${body.state}`);
+      if (!rawState) {
+        return reply.status(400).send({ error: 'Invalid or expired OAuth state parameter.' });
+      }
+      await redis.del(`oauth:google:state:${body.state}`);
+      const parsedState = JSON.parse(rawState) as { codeVerifier?: string; redirectUri?: string };
+      profile = await googleOidc.exchangeCode(
+        body.code,
+        parsedState.codeVerifier,
+        body.redirectUri || parsedState.redirectUri
+      );
+    } else {
+      return reply.status(400).send({ error: 'Either (code and state) or idToken is required.' });
+    }
+
+    const email = profile.email.trim().toLowerCase();
+    let user = await db
+      .selectFrom('users')
+      .where('email', '=', email)
+      .selectAll()
+      .executeTakeFirst();
+
+    if (user) {
+      if (user.status === 'DISABLED') {
+        return reply.status(403).send({ error: 'Account is disabled.' });
+      }
+      const existingLink = await redis.get(`oauth:google:user:${user.id}`);
+      if (user.password_hash && !existingLink && !body.linkConfirmed) {
+        return reply.status(409).send({
+          requiresAccountLink: true,
+          email,
+          message:
+            'An email/password Gravitron account already exists for this address. Confirm linking your Google account or sign in with your password.',
+        });
+      }
+      await redis.set(
+        `oauth:google:user:${user.id}`,
+        JSON.stringify({ googleSub: profile.sub, email, linkedAt: Date.now() })
+      );
+    } else {
+      const userId = crypto.randomUUID();
+      const orgId = crypto.randomUUID();
+      const displayName = profile.name?.trim() || email.split('@')[0];
+      const slug = `${displayName}-personal-${userId.substring(0, 8)}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '-');
+      const now = new Date();
+
+      await db.transaction().execute(async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: userId,
+            email,
+            password_hash: null,
+            display_name: displayName,
+            role: 'MEMBER',
+            status: 'ACTIVE',
+            created_at: now,
+            updated_at: now,
+          })
+          .execute();
+        await tx
+          .insertInto('organizations')
+          .values({
+            id: orgId,
+            name: `${displayName}'s Personal Organization`,
+            slug,
+            created_at: now,
+            updated_at: now,
+          })
+          .execute();
+        await tx
+          .insertInto('organization_members')
+          .values({
+            organization_id: orgId,
+            user_id: userId,
+            role: 'OWNER',
+            created_at: now,
+          })
+          .execute();
+        await tx
+          .insertInto('quotas')
+          .values({
+            id: crypto.randomUUID(),
+            organization_id: orgId,
+            tier: 'FREE',
+            max_workspaces: 5,
+            max_agent_tokens: 1000000,
+            tokens_used: 0,
+            reset_at: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+            created_at: now,
+            updated_at: now,
+          })
+          .execute();
+      });
+
+      await redis.set(
+        `oauth:google:user:${userId}`,
+        JSON.stringify({ googleSub: profile.sub, email, linkedAt: Date.now() })
+      );
+
+      user = await db.selectFrom('users').where('id', '=', userId).selectAll().executeTakeFirstOrThrow();
+    }
+
+    const session = await issueSessionTokensForUser(user);
+    return reply.send({ ...session, authProvider: 'google' });
+  } catch (err: any) {
+    return reply.status(401).send({ error: err?.message || 'Google authentication failed.' });
+  }
+});
+
+fastify.post('/api/v1/auth/google/link', async (request, reply) => {
+  const identity = await extractAuthenticatedUser(request);
+  if (!identity) {
+    return reply.status(401).send({ error: 'Authentication required to link Google account.' });
+  }
+  const body = (request.body || {}) as {
+    code?: string;
+    state?: string;
+    redirectUri?: string;
+    idToken?: string;
+  };
+  try {
+    let profile;
+    if (body.idToken) {
+      profile = await googleOidc.verifyIdToken(body.idToken);
+    } else if (body.code && body.state) {
+      const rawState = await redis.get(`oauth:google:state:${body.state}`);
+      if (!rawState) {
+        return reply.status(400).send({ error: 'Invalid or expired OAuth state parameter.' });
+      }
+      await redis.del(`oauth:google:state:${body.state}`);
+      const parsedState = JSON.parse(rawState) as { codeVerifier?: string; redirectUri?: string };
+      profile = await googleOidc.exchangeCode(
+        body.code,
+        parsedState.codeVerifier,
+        body.redirectUri || parsedState.redirectUri
+      );
+    } else {
+      return reply.status(400).send({ error: 'Either (code and state) or idToken is required.' });
+    }
+
+    const user = await db
+      .selectFrom('users')
+      .where('id', '=', identity.userId)
+      .select(['id', 'email', 'display_name'])
+      .executeTakeFirst();
+    if (!user) {
+      return reply.status(404).send({ error: 'User not found.' });
+    }
+
+    await redis.set(
+      `oauth:google:user:${user.id}`,
+      JSON.stringify({ googleSub: profile.sub, email: profile.email, linkedAt: Date.now() })
+    );
+    return reply.send({
+      linked: true,
+      googleEmail: profile.email,
+      message: 'Google account linked to your Gravitron identity.',
+    });
+  } catch (err: any) {
+    return reply.status(400).send({ error: err?.message || 'Failed to link Google account.' });
+  }
+});
+
+fastify.get('/api/v1/auth/profile', async (request, reply) => {
+  const identity = await extractAuthenticatedUser(request);
+  if (!identity) {
+    return reply.status(401).send({ error: 'Authentication required.' });
+  }
+  const user = await db
+    .selectFrom('users')
+    .where('id', '=', identity.userId)
+    .select(['id', 'email', 'display_name', 'password_hash', 'status'])
+    .executeTakeFirst();
+  if (!user) {
+    return reply.status(404).send({ error: 'User not found.' });
+  }
+  const googleLinkRaw = await redis.get(`oauth:google:user:${user.id}`);
+  const googleLink = googleLinkRaw ? JSON.parse(googleLinkRaw) : null;
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.display_name || user.email.split('@')[0],
+    hasPassword: Boolean(user.password_hash),
+    googleLinked: Boolean(googleLink),
+    googleEmail: googleLink?.email || null,
+    status: user.status,
   };
 });
 

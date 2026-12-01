@@ -7,6 +7,7 @@ import { ViewStateManager } from '../../../services/editor/ViewStateManager';
 import { LanguageRegistry } from '../../../lib/editor/LanguageRegistry';
 import { WorkspaceManager } from '../../../services/workspace/WorkspaceManager';
 import { EditorPerformance } from '../../../services/editor/EditorPerformance';
+import { useDebugStore } from '../../../stores/ide/debugStore';
 
 interface MonacoEditorProps {
   uri: string;
@@ -63,6 +64,7 @@ export function MonacoEditor({ uri, tabId, groupId }: MonacoEditorProps) {
         cursorBlinking: config.cursorBlinking || 'blink',
         cursorStyle: config.cursorStyle || 'line',
         lineNumbers: config.lineNumbers || 'on',
+        glyphMargin: true,
         guides: config.guides || { indentation: true },
         scrollBeyondLastLine:
           config.scrollBeyondLastLine !== undefined ? config.scrollBeyondLastLine : true,
@@ -108,6 +110,13 @@ export function MonacoEditor({ uri, tabId, groupId }: MonacoEditorProps) {
       EditorPerformance.markStart('editorSetModel');
       editor.setModel(model);
       ViewStateManager.restoreViewState(uri, editor);
+
+      const mouseDisposable = editor.onMouseDown((e: any) => {
+        // Click on glyph margin (type 2 in Monaco MouseTargetType) toggles a debugger breakpoint
+        if (e.target?.type === 2 && e.target?.position?.lineNumber) {
+          void useDebugStore.getState().toggleBreakpoint(uri, e.target.position.lineNumber);
+        }
+      });
       editor.focus();
       currentUriRef.current = uri;
       EditorPerformance.markEnd('editorSetModel');
@@ -117,6 +126,7 @@ export function MonacoEditor({ uri, tabId, groupId }: MonacoEditorProps) {
         if (onSaveListener) {
           onSaveListener();
         }
+        mouseDisposable?.dispose?.();
       };
     };
 
@@ -149,6 +159,7 @@ export function MonacoEditor({ uri, tabId, groupId }: MonacoEditorProps) {
         cursorBlinking: config.cursorBlinking || 'blink',
         cursorStyle: config.cursorStyle || 'line',
         lineNumbers: config.lineNumbers || 'on',
+        glyphMargin: true,
         guides: config.guides || { indentation: true },
         scrollBeyondLastLine:
           config.scrollBeyondLastLine !== undefined ? config.scrollBeyondLastLine : true,

@@ -3,18 +3,20 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { cn } from '@/lib/utils';
-import { ArrowLeft, Clock } from 'lucide-react';
+import { ArrowLeft, Clock, KeyRound } from 'lucide-react';
 import { AgentSettingsView } from '../../../components/ide/ai/AgentSettingsView';
+import { useAuthStore } from '../../../stores/auth';
 
 export default function SettingsPage() {
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState<'profile' | 'agent' | 'billing'>('profile');
+  const user = useAuthStore((s) => s.user);
+  const [activeTab, setActiveTab] = useState<'profile' | 'agent' | 'providers'>('profile');
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tab = params.get('tab');
-      if (tab === 'agent' || tab === 'billing' || tab === 'profile') {
+      if (tab === 'agent' || tab === 'providers' || tab === 'profile') {
         setActiveTab(tab);
       }
     }
@@ -60,15 +62,15 @@ export default function SettingsPage() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('billing')}
+            onClick={() => setActiveTab('providers')}
             className={cn(
               'w-full text-left p-2 rounded-md transition-colors',
-              activeTab === 'billing'
+              activeTab === 'providers'
                 ? 'bg-muted text-foreground font-medium'
                 : 'text-muted-foreground hover:text-foreground'
             )}
           >
-            Billing
+            AI Provider Connections
           </button>
         </div>
       </div>
@@ -76,31 +78,33 @@ export default function SettingsPage() {
       <div className="flex-1 pl-8">
         {activeTab === 'profile' && (
           <div>
-            <h3 className="text-xl font-medium mb-6">Profile Settings</h3>
+            <h3 className="text-xl font-medium mb-6">Gravitron Account Profile</h3>
             <div className="space-y-6">
               <div className="space-y-2">
                 <label className="text-sm font-medium text-muted-foreground">Email Address</label>
                 <input
                   type="email"
                   disabled
-                  value="admin@ag-ide.local"
-                  className="w-full max-w-md h-9 bg-card border border-border rounded-md px-3 text-sm text-muted-foreground opacity-70"
+                  value={user?.email || 'Not signed in'}
+                  className="w-full max-w-md h-9 bg-card border border-border rounded-md px-3 text-sm text-muted-foreground opacity-80"
                 />
               </div>
               <div className="space-y-2">
                 <label className="text-sm font-medium text-foreground">Display Name</label>
                 <input
                   type="text"
-                  defaultValue="Admin User"
-                  className="w-full max-w-md h-9 bg-card border border-border rounded-md px-3 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  disabled
+                  value={user?.displayName || 'Local User'}
+                  className="w-full max-w-md h-9 bg-card border border-border rounded-md px-3 text-sm text-foreground opacity-80"
                 />
               </div>
-              <button
-                type="button"
-                className="px-4 py-2 bg-primary text-primary-foreground text-sm font-medium rounded-md"
-              >
-                Save Changes
-              </button>
+              <div className="p-4 rounded-lg border border-border bg-card/60 max-w-md space-y-1.5">
+                <div className="text-sm font-medium text-foreground">Identity &amp; External AI Access</div>
+                <p className="text-xs text-muted-foreground">
+                  Your Gravitron account (Email or Google Sign-In) is solely for Gravitron identity.
+                  Connect Gemini, OpenAI, and Anthropic Claude separately under AI Provider Connections.
+                </p>
+              </div>
             </div>
           </div>
         )}
@@ -117,16 +121,23 @@ export default function SettingsPage() {
                 and govern AgentRouter specialists.
               </p>
             </div>
-            <AgentSettingsView />
+            <AgentSettingsView initialSection="timeouts" />
           </div>
         )}
 
-        {activeTab === 'billing' && (
-          <div>
-            <h3 className="text-xl font-medium mb-2">Billing</h3>
-            <p className="text-sm text-muted-foreground">
-              Manage your workspace subscription and usage limits from the web dashboard.
-            </p>
+        {activeTab === 'providers' && (
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <div className="flex items-center space-x-2">
+                <KeyRound className="w-5 h-5 text-primary" />
+                <h3 className="text-xl font-medium">AI Provider Connections</h3>
+              </div>
+              <p className="text-sm text-muted-foreground">
+                Connect your Google Gemini, OpenAI, and Anthropic Claude developer accounts.
+                Local GGUF models work independently without any cloud account.
+              </p>
+            </div>
+            <AgentSettingsView initialSection="providers" />
           </div>
         )}
       </div>

@@ -117,11 +117,13 @@ export function AgentTasksView() {
 }
 
 export function PlanningView() {
-  const { plan, specialistActivities, pendingApproval } = useAgentStore();
+  const { plan, specialistActivities, pendingApproval, orchestrationRun } = useAgentStore();
+  const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const setActiveSecondaryActivity = useLayoutStore((s) => s.setActiveSecondaryActivity);
   const agentManager = useMemo(() => new AgentManager(), []);
 
   const [status, setStatus] = useState<AgentProtocol.SpecialistsStatusResponsePayload | null>(null);
+  const [savedRuns, setSavedRuns] = useState<AgentProtocol.OrchestrationRunState[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -131,7 +133,26 @@ export function PlanningView() {
       .getSpecialistsStatus()
       .then((res) => setStatus(res))
       .catch(() => {});
-  }, [agentManager]);
+    agentManager
+      .listOrchestrationRuns(activeWorkspaceId || undefined)
+      .then((runs) => setSavedRuns(runs || []))
+      .catch(() => {});
+  }, [agentManager, activeWorkspaceId, orchestrationRun?.phase, orchestrationRun?.updatedAt]);
+
+  const handleResumeRun = async (run: AgentProtocol.OrchestrationRunState) => {
+    if (!agentManager.isAvailable()) return;
+    setErrorText(null);
+    try {
+      await agentManager.resumeOrchestration({
+        runId: run.runId,
+        workspaceId: run.workspaceId,
+        conversationId: run.conversationId,
+        prompt: run.objective,
+      });
+    } catch (err: any) {
+      setErrorText(err?.message || 'Failed to resume orchestration run');
+    }
+  };
 
   const handleDiscover = async () => {
     if (!agentManager.isAvailable()) return;
@@ -180,6 +201,112 @@ export function PlanningView() {
           >
             Review & Approve in Chat &rarr;
           </button>
+        </div>
+      )}
+
+      {orchestrationRun && (
+        <div className="space-y-2 bg-card p-3 rounded-lg border border-primary/30">
+          <div className="flex items-center justify-between gap-2">
+            <h5 className="font-semibold text-foreground text-[11px] flex items-center space-x-1.5">
+              <Bot className="w-3.5 h-3.5 text-primary" />
+              <span>Multi-Agent Orchestration</span>
+            </h5>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/15 text-primary uppercase">
+              {orchestrationRun.phase}
+            </span>
+          </div>
+          <div className="text-[11px] text-muted-foreground line-clamp-2">
+            {orchestrationRun.objective}
+          </div>
+
+          <div className="space-y-1.5 max-h-56 overflow-y-auto">
+            {orchestrationRun.subtasks.map((st) => (
+              <div
+                key={st.id}
+                className="p-2 rounded bg-background/60 border border-border/40 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-medium text-foreground truncate">
+                    [{st.role}] {st.title}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                      st.status === 'completed'
+                        ? 'bg-emerald-950 text-emerald-300'
+                        : st.status === 'running' || st.status === 'queued'
+                          ? 'bg-blue-950 text-blue-300'
+                          : st.status === 'failed'
+                            ? 'bg-red-950 text-red-300'
+                            : 'bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    {st.status}
+                  </span>
+                </div>
+                {st.routing && (
+                  <div className="text-[10px] text-muted-foreground">
+                    Routed: <span className="font-mono text-foreground">{st.routing.selectedSpecialistId}</span>{' '}
+                    ({st.routing.target})
+                  </div>
+                )}
+                {st.error && <div className="text-[10px] text-red-400">{st.error}</div>}
+              </div>
+            ))}
+          </div>
+
+          {orchestrationRun.verification && (
+            <div
+              className={`p-2 rounded text-[10px] border ${
+                orchestrationRun.verification.passed
+                  ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300'
+                  : 'bg-red-950/30 border-red-800/50 text-red-300'
+              }`}
+            >
+              Verification: {orchestrationRun.verification.summary}
+            </div>
+          )}
+
+          {orchestrationRun.resumable &&
+            (orchestrationRun.phase === 'paused' || orchestrationRun.phase === 'failed') && (
+              <button
+                type="button"
+                onClick={() => void handleResumeRun(orchestrationRun)}
+                className="w-full py-1 px-2 rounded bg-primary/20 hover:bg-primary/30 text-primary text-[11px] font-medium flex items-center justify-center space-x-1"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Resume from Checkpoint</span>
+              </button>
+            )}
+        </div>
+      )}
+
+      {!orchestrationRun && savedRuns.some((r) => r.resumable && r.phase !== 'completed') && (
+        <div className="space-y-1.5 bg-card p-3 rounded-lg border border-border/60">
+          <h5 className="font-semibold text-foreground text-[11px]">Resumable Checkpoints</h5>
+          {savedRuns
+            .filter((r) => r.resumable && r.phase !== 'completed')
+            .slice(0, 3)
+            .map((r) => (
+              <div
+                key={r.runId}
+                className="flex items-center justify-between gap-2 p-2 rounded bg-background/60 border border-border/40"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] text-foreground truncate">{r.objective}</div>
+                  <div className="text-[10px] text-muted-foreground">
+                    {r.phase} • {r.subtasks.filter((s) => s.status === 'completed').length}/
+                    {r.subtasks.length} done
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleResumeRun(r)}
+                  className="px-2 py-1 rounded bg-primary/15 hover:bg-primary/25 text-primary text-[10px] font-medium shrink-0"
+                >
+                  Resume
+                </button>
+              </div>
+            ))}
         </div>
       )}
 

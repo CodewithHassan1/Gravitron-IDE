@@ -21,6 +21,10 @@ import {
 } from 'lucide-react';
 import { SearchPanel } from '../search/SearchPanel';
 import { SourceControlView } from '../scm/SourceControlView';
+import { RunAndDebugView } from '../run/RunAndDebugView';
+import { ExtensionsView } from '../extensions/ExtensionsView';
+import { SettingsWindow } from '../settings/SettingsWindow';
+import { Settings } from 'lucide-react';
 import { TreeController } from '../../../lib/tree/TreeController';
 import { WorkspaceManager } from '../../../services/workspace/WorkspaceManager';
 import { useWorkspaceTreeStore } from '../../../stores/ide/workspaceTreeStore';
@@ -109,32 +113,6 @@ function ExplorerActions() {
   );
 }
 
-function RunAndDebugView() {
-  return (
-    <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-4">
-      <div className="space-y-1">
-        <h3 className="text-sm font-medium text-foreground">Run & Debug</h3>
-        <p className="text-xs text-muted-foreground">
-          Debug support will become available once a launch configuration is created.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function ExtensionsView() {
-  return (
-    <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-4">
-      <div className="space-y-1">
-        <h3 className="text-sm font-medium text-foreground">Extensions</h3>
-        <p className="text-xs text-muted-foreground">
-          Extension marketplace will be available in a future milestone.
-        </p>
-      </div>
-    </div>
-  );
-}
-
 // Initialize registries
 registerExplorerContextMenu();
 
@@ -165,7 +143,7 @@ export function registerPrimaryViews() {
   });
 
   ViewRegistry.register({
-    id: 'run-and-debug',
+    id: 'run-debug',
     title: 'Run and Debug',
     icon: PlaySquare,
     placement: 'primary',
@@ -178,5 +156,13 @@ export function registerPrimaryViews() {
     icon: Blocks,
     placement: 'primary',
     component: ExtensionsView,
+  });
+
+  ViewRegistry.register({
+    id: 'settings',
+    title: 'Settings',
+    icon: Settings,
+    placement: 'primary',
+    component: SettingsWindow,
   });
 }

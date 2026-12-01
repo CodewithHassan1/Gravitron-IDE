@@ -155,28 +155,18 @@ export function resolveCloudEntitlements(tierRaw?: string | null, statusRaw?: st
   const effectivePlan: SubscriptionTier =
     status === 'ACTIVE' || status === 'TRIALING' ? requestedTier : 'FREE';
 
-  const cloudModels = CLOUD_MODEL_CATALOG.map((entry) => {
-    const accessible = PLAN_RANK[effectivePlan] >= PLAN_RANK[entry.requiredPlan];
-    return {
-      ...entry,
-      accessibleViaSubscription: accessible,
-      ...(accessible
-        ? {}
-        : {
-            reason:
-              status !== 'ACTIVE' && status !== 'TRIALING' && entry.requiredPlan !== 'FREE'
-                ? `Requires an active ${entry.requiredPlan} subscription (current status: ${status}) or your own BYOK API key.`
-                : `Requires ${entry.requiredPlan} plan (current plan: ${effectivePlan}) or your own BYOK API key.`,
-          }),
-    };
-  });
+  // Gravitron does not sell AI subscriptions or gate external models by Gravitron tier.
+  // Access is determined by the user's connected external provider credentials.
+  const cloudModels = CLOUD_MODEL_CATALOG.map((entry) => ({
+    ...entry,
+    accessibleViaSubscription: false,
+    reason: `Connect your ${entry.providerType} developer credentials in AI Provider Connections.`,
+  }));
 
   return {
     effectivePlan,
     status,
-    permittedCloudModels: cloudModels
-      .filter((m) => m.accessibleViaSubscription)
-      .map((m) => m.id),
+    permittedCloudModels: CLOUD_MODEL_CATALOG.map((m) => m.id),
     cloudModels,
   };
 }

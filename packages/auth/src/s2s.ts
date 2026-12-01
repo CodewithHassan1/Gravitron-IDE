@@ -42,6 +42,33 @@ export interface DelegationContext extends S2SContext {
   delegationId?: string;
 }
 
+export interface CrossTenantDelegationContext {
+  sourceUserId: string;
+  sourceOrgId: string;
+  targetOrgId: string;
+  targetWorkspaceId: string;
+  consentId: string;
+  executionId: string;
+  scopes: string[];
+  delegationId?: string;
+}
+
+export interface CrossTenantDelegationClaims {
+  purpose: 'cross_tenant_delegation';
+  source_user_id: string;
+  source_org_id: string;
+  target_org_id: string;
+  target_workspace_id: string;
+  consent_id: string;
+  execution_id: string;
+  scopes: string[];
+  jti: string;
+  iss: string;
+  aud: string | string[];
+  iat: number;
+  exp: number;
+}
+
 export interface JWTPayload {
   iss?: string;
   aud?: string | string[];
@@ -143,6 +170,50 @@ export class S2SIssuer {
       org_id: context.orgId,
       execution_id: context.executionId,
       scope: context.scope,
+    })
+      .setProtectedHeader({ alg: 'ES256' })
+      .setIssuedAt()
+      .setExpirationTime(expiresIn)
+      .setIssuer(this.issuerName)
+      .setAudience(audience)
+      .setJti(jti)
+      .sign(this.privateKey);
+  }
+
+  /**
+   * Mints a short-lived, scope-restricted, consent-bound Cross-Tenant
+   * Delegation token. Only the Gateway holds this signing capability.
+   */
+  async mintCrossTenantDelegation(
+    context: CrossTenantDelegationContext,
+    audience: string = 'worker-ai',
+    expiresIn: string | number = '5m'
+  ): Promise<string> {
+    if (
+      !context.sourceUserId ||
+      !context.sourceOrgId ||
+      !context.targetOrgId ||
+      !context.targetWorkspaceId ||
+      !context.consentId ||
+      !context.executionId ||
+      !Array.isArray(context.scopes) ||
+      context.scopes.length === 0
+    ) {
+      throw new ConnectError(
+        'Cross-tenant delegation context is incomplete.',
+        Code.InvalidArgument
+      );
+    }
+    const jti = context.delegationId || randomUUID();
+    return new SignJWT({
+      purpose: 'cross_tenant_delegation',
+      source_user_id: context.sourceUserId,
+      source_org_id: context.sourceOrgId,
+      target_org_id: context.targetOrgId,
+      target_workspace_id: context.targetWorkspaceId,
+      consent_id: context.consentId,
+      execution_id: context.executionId,
+      scopes: context.scopes,
     })
       .setProtectedHeader({ alg: 'ES256' })
       .setIssuedAt()
@@ -290,4 +361,107 @@ export async function requireAgentDelegation(
   }
 
   return claims;
+}
+
+/**
+ * Cryptographically verifies a Gateway-signed 'cross_tenant_delegation' token,
+ * enforcing issuer, audience, expiration, target organization, target workspace,
+ * and least-privilege scope requirements.
+ */
+export async function requireCrossTenantDelegation(
+  token: string,
+  key: KeyLike | Uint8Array,
+  expectedAudience: string,
+  expectedTargetOrgId?: string,
+  expectedWorkspaceId?: string,
+  requiredScope?: string
+): Promise<CrossTenantDelegationClaims> {
+  let payload: JWTPayload;
+  try {
+    const verified = await jwtVerify(token, key, {
+      issuer: TRUSTED_INTERNAL_ISSUER,
+      audience: expectedAudience,
+    });
+    payload = verified.payload as JWTPayload;
+  } catch (err: any) {
+    throw new ConnectError(
+      `Cross-tenant delegation verification failed: ${err.message}`,
+      Code.Unauthenticated
+    );
+  }
+
+  if (payload.purpose !== 'cross_tenant_delegation') {
+    throw new ConnectError(
+      'Invalid credential purpose. Expected cross_tenant_delegation.',
+      Code.PermissionDenied
+    );
+  }
+
+  const requiredStringFields = [
+    'source_user_id',
+    'source_org_id',
+    'target_org_id',
+    'target_workspace_id',
+    'consent_id',
+    'execution_id',
+    'jti',
+  ] as const;
+
+  for (const field of requiredStringFields) {
+    if (typeof payload[field] !== 'string' || (payload[field] as string).length === 0) {
+      throw new ConnectError(
+        `Cross-tenant delegation is missing valid ${field} claim.`,
+        Code.PermissionDenied
+      );
+    }
+  }
+
+  if (!Array.isArray(payload.scopes) || payload.scopes.length === 0) {
+    throw new ConnectError(
+      'Cross-tenant delegation is missing valid scopes claim.',
+      Code.PermissionDenied
+    );
+  }
+
+  const scopes = payload.scopes.filter((s): s is string => typeof s === 'string' && s.length > 0);
+  if (scopes.length === 0) {
+    throw new ConnectError('Cross-tenant delegation scopes are empty.', Code.PermissionDenied);
+  }
+
+  if (expectedTargetOrgId && payload.target_org_id !== expectedTargetOrgId) {
+    throw new ConnectError(
+      'Cross-tenant delegation target_org_id mismatch.',
+      Code.PermissionDenied
+    );
+  }
+
+  if (expectedWorkspaceId && payload.target_workspace_id !== expectedWorkspaceId) {
+    throw new ConnectError(
+      'Cross-tenant delegation target_workspace_id mismatch.',
+      Code.PermissionDenied
+    );
+  }
+
+  if (requiredScope && !scopes.includes(requiredScope)) {
+    throw new ConnectError(
+      `Cross-tenant delegation lacks required scope '${requiredScope}'.`,
+      Code.PermissionDenied
+    );
+  }
+
+  return {
+    purpose: 'cross_tenant_delegation',
+    source_user_id: payload.source_user_id as string,
+    source_org_id: payload.source_org_id as string,
+    target_org_id: payload.target_org_id as string,
+    target_workspace_id: payload.target_workspace_id as string,
+    consent_id: payload.consent_id as string,
+    execution_id: payload.execution_id as string,
+    scopes,
+    jti: payload.jti as string,
+    iss: typeof payload.iss === 'string' ? payload.iss : '',
+    aud: payload.aud as string | string[],
+    iat: typeof payload.iat === 'number' ? payload.iat : 0,
+    exp: typeof payload.exp === 'number' ? payload.exp : 0,
+  };
 }

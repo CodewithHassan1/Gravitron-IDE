@@ -97,15 +97,17 @@ export function AgentSettingsView({
   const [togglingSpecialist, setTogglingSpecialist] = useState<string | null>(null);
 
   const agentManager = useMemo(() => new AgentManager(), []);
-  const entitlements = useModelStore((s) => s.entitlements);
-  const fetchEntitlements = useModelStore((s) => s.fetchEntitlements);
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const providerConnections = useModelStore((s) => s.providerConnections);
+  const refreshProviderConnections = useModelStore((s) => s.refreshProviderConnections);
+  const connectProvider = useModelStore((s) => s.connectProvider);
+  const disconnectProvider = useModelStore((s) => s.disconnectProvider);
+  const [connectingProvider, setConnectingProvider] = useState<boolean>(false);
 
   useEffect(() => {
-    if (accessToken && !entitlements) {
-      void fetchEntitlements(accessToken);
+    if (agentManager.isAvailable()) {
+      void refreshProviderConnections();
     }
-  }, [accessToken, entitlements, fetchEntitlements]);
+  }, [agentManager, refreshProviderConnections]);
 
   useEffect(() => {
     setSection(initialSection);
@@ -518,38 +520,126 @@ export function AgentSettingsView({
       {/* 1. PROVIDERS & CREDENTIALS */}
       {section === 'providers' && (
         <div className="space-y-4">
-          {entitlements && (
-            <div className="p-3 rounded-lg border border-border bg-card/60 flex items-center justify-between gap-2">
-              <div className="flex items-center space-x-2 min-w-0">
-                <Crown className="w-4 h-4 text-primary shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-foreground">
-                    Gravitron Plan: {entitlements.plan}
-                  </div>
-                  <div className="text-[11px] text-muted-foreground truncate">
-                    Status: {entitlements.subscriptionStatus} · Monthly tokens:{' '}
-                    {entitlements.quotas.maxAgentTokens.toLocaleString()}
-                  </div>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 rounded bg-primary/15 text-primary text-[10px] font-semibold shrink-0">
-                {entitlements.permittedCloudModels.length} Cloud Models
-              </span>
-            </div>
-          )}
-
           <div className="space-y-1">
             <h3 className="text-base font-semibold text-foreground flex items-center space-x-2">
               <KeyRound className="w-4 h-4 text-primary" />
-              <span>AI Providers & Encrypted Credentials</span>
+              <span>AI Provider Connections</span>
             </h3>
             <p className="text-xs text-muted-foreground">
-              API keys are stored encrypted in the main process via OS keychain (Electron
-              safeStorage) and never exposed back to the UI.
+              Connect your Google Gemini, OpenAI, and Anthropic Claude developer accounts. Credentials
+              are encrypted in the Electron main process and never exposed to renderer JavaScript.
+              Gravitron does not sell AI subscriptions—model availability reflects your verified
+              provider connections.
             </p>
           </div>
 
-          <div className={cn('grid gap-2', compact ? 'grid-cols-1' : 'grid-cols-3')}>
+          {/* Per-Provider Connection Status Cards */}
+          <div className={cn('grid gap-2.5', compact ? 'grid-cols-1' : 'grid-cols-3')}>
+            {(['gemini', 'openai', 'anthropic'] as const).map((type) => {
+              const conn = providerConnections.find((c) => c.providerType === type);
+              const meta = providerConfig?.providers.find((p) => p.type === type);
+              const label =
+                conn?.displayName ||
+                meta?.name ||
+                (type === 'gemini'
+                  ? 'Google Gemini'
+                  : type === 'openai'
+                    ? 'OpenAI'
+                    : 'Anthropic Claude');
+              const status = conn?.status || (meta?.isConfigured ? 'requires_attention' : 'not_connected');
+              const isSelected = selectedProvider === type;
+
+              const statusBadgeClass =
+                status === 'connected'
+                  ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/60'
+                  : status === 'invalid_credentials' ||
+                      status === 'auth_expired' ||
+                      status === 'unsupported_subscription_auth'
+                    ? 'bg-red-950/60 text-red-300 border-red-800/60'
+                    : status === 'usage_limit_reached' || status === 'requires_attention'
+                      ? 'bg-amber-950/60 text-amber-300 border-amber-800/60'
+                      : 'bg-zinc-900 text-zinc-400 border-zinc-800';
+
+              const statusLabel: Record<string, string> = {
+                not_connected: 'Not connected',
+                connecting: 'Connecting',
+                connected: 'Connected',
+                auth_expired: 'Authentication expired',
+                invalid_credentials: 'Invalid credentials',
+                provider_unavailable: 'Provider unavailable',
+                usage_limit_reached: 'Usage limit reached',
+                unsupported_subscription_auth: 'Unsupported subscription auth',
+                requires_attention: 'Requires attention',
+              };
+
+              return (
+                <div
+                  key={type}
+                  onClick={() => handleSelectProvider(type)}
+                  className={cn(
+                    'p-3 rounded-xl border cursor-pointer transition-colors space-y-2',
+                    isSelected
+                      ? 'bg-primary/10 border-primary text-foreground'
+                      : 'bg-card/50 border-border text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground">{label}</span>
+                    <span
+                      className={cn(
+                        'px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0',
+                        statusBadgeClass
+                      )}
+                    >
+                      {statusLabel[status] || status}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-muted-foreground space-y-0.5">
+                    {conn?.keyHint && (
+                      <div>
+                        Key: <span className="font-mono text-foreground">{conn.keyHint}</span>
+                      </div>
+                    )}
+                    {status === 'connected' && conn?.availableModels?.length ? (
+                      <div className="text-emerald-400">
+                        {conn.availableModels.length} accessible model(s) verified
+                      </div>
+                    ) : null}
+                    {conn?.lastValidatedAt && (
+                      <div>
+                        Validated: {new Date(conn.lastValidatedAt).toLocaleTimeString()}
+                      </div>
+                    )}
+                    {conn?.error && <div className="text-red-400 line-clamp-2">{conn.error}</div>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Selected Provider Policy & Unsupported Consumer Auth Notice */}
+          {(() => {
+            const activeConn = providerConnections.find((c) => c.providerType === selectedProvider);
+            if (!activeConn) return null;
+            return (
+              <div className="p-3 rounded-lg border border-border/70 bg-background/60 text-[11px] text-muted-foreground space-y-1.5">
+                <div>{activeConn.policyNote}</div>
+                {selectedProvider === 'openai' && (
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50">
+                    <span>
+                      <strong className="text-foreground">Sign in with ChatGPT (Plan Sharing):</strong>{' '}
+                      {activeConn.chatgptPlanEligibility === 'available'
+                        ? 'Eligible'
+                        : 'Unavailable — pending official OpenAI participating-app OAuth registration.'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Legacy provider tab selector kept in sync */}
+          <div className="hidden">
             {(['gemini', 'anthropic', 'openai'] as AgentProtocol.SupportedProviderType[]).map(
               (type) => {
                 const meta = providerConfig?.providers.find((p) => p.type === type);
@@ -704,11 +794,43 @@ export function AgentSettingsView({
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                disabled={savingProvider || loading || !ipcAvailable}
-                onClick={() => void handleSaveProvider()}
+                disabled={connectingProvider || savingProvider || loading || !ipcAvailable}
+                onClick={async () => {
+                  if (selectedProvider === 'local') return;
+                  setConnectingProvider(true);
+                  setFeedback(null);
+                  try {
+                    const res = await connectProvider({
+                      providerType: selectedProvider,
+                      authMethod: 'api_key',
+                      apiKey: apiKeyInput.trim() || undefined,
+                      baseURL: baseUrlInput.trim() || undefined,
+                      model: selectedModel,
+                    });
+                    if (res?.status === 'connected') {
+                      setApiKeyInput('');
+                      const cfg = await agentManager.getProviderConfig();
+                      setProviderConfig(cfg);
+                      onProviderConfigChanged?.(cfg);
+                      setFeedback({
+                        type: 'success',
+                        text: `Connected ${res.displayName} (${res.availableModels.length} accessible models discovered).`,
+                      });
+                    } else if (res) {
+                      setFeedback({
+                        type: 'error',
+                        text: res.error || `Connection status: ${res.status}`,
+                      });
+                    }
+                  } catch (err: any) {
+                    setFeedback({ type: 'error', text: err?.message || 'Connection failed' });
+                  } finally {
+                    setConnectingProvider(false);
+                  }
+                }}
                 className="px-4 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 transition-colors"
               >
-                {savingProvider ? 'Saving...' : 'Save & Activate'}
+                {connectingProvider ? 'Validating...' : 'Connect & Validate'}
               </button>
 
               <button
@@ -722,8 +844,32 @@ export function AgentSettingsView({
                 ) : (
                   <PlugZap className="w-3.5 h-3.5 text-primary" />
                 )}
-                <span>{testingProvider ? 'Testing...' : 'Test Connection'}</span>
+                <span>{testingProvider ? 'Testing...' : 'Test Model Ping'}</span>
               </button>
+
+              {(selectedProvider as string) !== 'local' &&
+                (activeProviderMeta?.isConfigured ||
+                  providerConnections.find((c) => c.providerType === selectedProvider)?.status ===
+                    'connected') && (
+                  <button
+                    type="button"
+                    disabled={connectingProvider || loading || !ipcAvailable}
+                    onClick={async () => {
+                      if ((selectedProvider as string) === 'local') return;
+                      await disconnectProvider(selectedProvider as 'gemini' | 'openai' | 'anthropic');
+                      const cfg = await agentManager.getProviderConfig();
+                      setProviderConfig(cfg);
+                      onProviderConfigChanged?.(cfg);
+                      setFeedback({
+                        type: 'success',
+                        text: `Disconnected ${selectedProvider}. Credentials removed.`,
+                      });
+                    }}
+                    className="px-3.5 py-2 border border-red-800/60 bg-red-950/30 hover:bg-red-950/60 text-red-300 text-xs font-medium rounded-md transition-colors"
+                  >
+                    Disconnect
+                  </button>
+                )}
             </div>
           </div>
         </div>

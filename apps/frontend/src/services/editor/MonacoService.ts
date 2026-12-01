@@ -1,25 +1,28 @@
 import { loader } from '@monaco-editor/react';
+import { useDiagnosticsStore, type Diagnostic, type DiagnosticSeverity } from '../../stores/ide/diagnosticsStore';
+import { WorkspaceEvents } from '../workspace/WorkspaceEvents';
+import { WorkspaceEventType } from '../workspace/types';
 
 export class MonacoService {
   private monaco: any = null;
   private isLoaded = false;
   private loadPromise: Promise<any> | null = null;
+  private markersWired = false;
 
   async loadMonaco(): Promise<any> {
     if (this.isLoaded && this.monaco) return this.monaco;
     if (this.loadPromise) return this.loadPromise;
 
-    this.loadPromise = new Promise(async (resolve, reject) => {
-      try {
-        const monaco = await loader.init();
-        this.monaco = monaco;
-        this.isLoaded = true;
-        this.setupGlobals();
-        resolve(monaco);
-      } catch (err) {
-        reject(err);
-      }
-    });
+    this.loadPromise = (async () => {
+      // Dynamic import avoids SSR 'window is not defined' while bundling monaco-editor locally (zero CDN dependency)
+      const monaco = await import('monaco-editor');
+      loader.config({ monaco });
+      const loaded = await loader.init();
+      this.monaco = loaded;
+      this.isLoaded = true;
+      this.setupGlobals();
+      return loaded;
+    })();
 
     return this.loadPromise;
   }
@@ -30,9 +33,68 @@ export class MonacoService {
   }
 
   private setupGlobals() {
-    if (!this.monaco) return;
+    if (!this.monaco || this.markersWired) return;
+    this.markersWired = true;
 
-    // Setup global semantic highlighting configuration or any global overrides
-    // e.g. bracket pair colorization defaults if not handled by editor options
+    const ts = this.monaco.languages?.typescript;
+    if (ts) {
+      const compilerOptions = {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeJs,
+        allowNonTsExtensions: true,
+        allowJs: true,
+        checkJs: false,
+        jsx: ts.JsxEmit.ReactJSX,
+        strict: true,
+        esModuleInterop: true,
+        noEmit: true,
+      };
+      ts.typescriptDefaults.setCompilerOptions(compilerOptions);
+      ts.javascriptDefaults.setCompilerOptions(compilerOptions);
+      ts.typescriptDefaults.setDiagnosticsOptions({
+        noSemanticValidation: false,
+        noSyntaxValidation: false,
+      });
+      ts.javascriptDefaults.setDiagnosticsOptions({
+        noSemanticValidation: false,
+        noSyntaxValidation: false,
+      });
+      ts.typescriptDefaults.setEagerModelSync(true);
+      ts.javascriptDefaults.setEagerModelSync(true);
+    }
+
+    // Bridge Monaco marker changes (TypeScript/JavaScript compiler diagnostics) to ProblemsPanel store
+    this.monaco.editor.onDidChangeMarkers((uris: any[]) => {
+      const store = useDiagnosticsStore.getState();
+      for (const uri of uris) {
+        const uriStr = typeof uri?.path === 'string' ? uri.path : String(uri);
+        const markers = this.monaco.editor.getModelMarkers({ resource: uri }) || [];
+        const mapped: Diagnostic[] = markers.map((m: any, idx: number) => {
+          let severity: DiagnosticSeverity = 'info';
+          if (m.severity === 8) severity = 'error';
+          else if (m.severity === 4) severity = 'warning';
+          else if (m.severity === 1) severity = 'hint';
+          return {
+            id: `${uriStr}:${m.startLineNumber}:${m.startColumn}:${idx}`,
+            uri: uriStr,
+            severity,
+            message: m.message,
+            line: m.startLineNumber,
+            column: m.startColumn,
+            endLine: m.endLineNumber,
+            endColumn: m.endColumn,
+            source: m.source || 'typescript',
+            code: typeof m.code === 'object' ? m.code?.value : m.code,
+          };
+        });
+        store.publishDiagnostics(uriStr, mapped);
+      }
+    });
+
+    // Clear stale diagnostics when workspace closes
+    WorkspaceEvents.on(WorkspaceEventType.WorkspaceClosed, () => {
+      useDiagnosticsStore.getState().clearDiagnostics();
+    });
   }
 }

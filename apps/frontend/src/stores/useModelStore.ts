@@ -1,9 +1,12 @@
 import { create } from 'zustand';
 import type {
   AccountEntitlements,
+  ConnectProviderRequestPayload,
+  CloudProviderId,
   DownloadProgressInfo,
   LocalModelsSnapshot,
   LocalRuntimeStatus,
+  ProviderConnectionInfo,
 } from '@ag/protocol';
 import { AgentManager } from '../services/ai/AgentManager';
 import { modelManager } from '../services/models/ModelManager';
@@ -17,12 +20,18 @@ interface ModelStoreState {
   localSnapshot: LocalModelsSnapshot | null;
   localLoading: boolean;
   localError: string | null;
+  providerConnections: ProviderConnectionInfo[];
+  providerConnectionsLoading: boolean;
   isMarketplaceOpen: boolean;
   isSetupWizardOpen: boolean;
   setMarketplaceOpen: (open: boolean) => void;
   setSetupWizardOpen: (open: boolean) => void;
   fetchEntitlements: (accessToken: string | null) => Promise<AccountEntitlements | null>;
   clearEntitlements: () => Promise<void>;
+  refreshProviderConnections: () => Promise<ProviderConnectionInfo[]>;
+  connectProvider: (payload: ConnectProviderRequestPayload) => Promise<ProviderConnectionInfo | null>;
+  disconnectProvider: (providerType: CloudProviderId) => Promise<ProviderConnectionInfo[]>;
+  syncActiveUser: (userId?: string | null) => Promise<void>;
   refreshLocalModels: () => Promise<LocalModelsSnapshot | null>;
   applyDownloadProgress: (info: DownloadProgressInfo) => void;
   applyRuntimeStatus: (status: LocalRuntimeStatus) => void;
@@ -35,6 +44,8 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
   localSnapshot: null,
   localLoading: false,
   localError: null,
+  providerConnections: [],
+  providerConnectionsLoading: false,
   isMarketplaceOpen: false,
   isSetupWizardOpen: false,
 
@@ -65,6 +76,39 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     if (agentManager.isAvailable()) {
       await agentManager.clearEntitlements().catch(() => {});
     }
+  },
+
+  refreshProviderConnections: async () => {
+    if (!agentManager.isAvailable()) return [];
+    set({ providerConnectionsLoading: true });
+    try {
+      const conns = await agentManager.getProviderConnections();
+      set({ providerConnections: conns || [], providerConnectionsLoading: false });
+      return conns || [];
+    } catch {
+      set({ providerConnectionsLoading: false });
+      return [];
+    }
+  },
+
+  connectProvider: async (payload) => {
+    if (!agentManager.isAvailable()) return null;
+    const updated = await agentManager.connectProvider(payload);
+    await get().refreshProviderConnections();
+    return updated;
+  },
+
+  disconnectProvider: async (providerType) => {
+    if (!agentManager.isAvailable()) return [];
+    const conns = await agentManager.disconnectProvider(providerType);
+    set({ providerConnections: conns || [] });
+    return conns || [];
+  },
+
+  syncActiveUser: async (userId) => {
+    if (!agentManager.isAvailable()) return;
+    const conns = await agentManager.setActiveUser(userId);
+    set({ providerConnections: conns || [] });
   },
 
   refreshLocalModels: async () => {

@@ -1,7 +1,18 @@
 import { IService, ILifecycleService, IIpcService } from './IService';
 import { ServiceIds } from './ServiceIds';
-import { AgentRuntime, SpecialistRegistry, verifyDelegationWithPublicKey } from '@ag/worker-ai';
+import {
+  AgentRuntime,
+  SpecialistRegistry,
+  verifyDelegationWithPublicKey,
+  DynamicSpecialistRouter,
+  ExecutionCheckpointStore,
+  MultiAgentOrchestrator,
+  createWorkspaceOrchestrator,
+} from '@ag/worker-ai';
 import type { DelegationContext } from '@ag/worker-ai';
+import { ProviderFactory } from '@ag/ai-providers';
+import { app } from 'electron';
+import * as path from 'path';
 import {
   Channels,
   AgentProtocol,
@@ -9,6 +20,9 @@ import {
   ResponseEnvelope,
   ProtocolVersion,
   type AccountEntitlements,
+  type ConnectProviderRequestPayload,
+  type DisconnectProviderRequestPayload,
+  type ProviderConnectionInfo,
 } from '@ag/protocol';
 import { IpcContext } from '../ipc/IpcContext';
 import { WindowService } from './WindowService';
@@ -57,6 +71,8 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   private routerConnected = false;
   private routerEndpoint = 'https://agent-router.org/mcp';
   private routerLastError?: string;
+  private orchestrators = new Map<string, MultiAgentOrchestrator>();
+  private sharedRouter = new DynamicSpecialistRouter();
 
   constructor(
     windowService: WindowService,
@@ -268,120 +284,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             orgId,
           } = payload;
 
-          if (!workspaceId || !prompt) {
-            throw new Error('workspaceId and prompt are required to start an agent');
-          }
-          if (providerType !== 'local' && (!accessToken || typeof accessToken !== 'string')) {
-            throw new Error('A renderer access token is required to authorize agent execution');
-          }
-
-          // Resolve provider and securely inject credentials
-          const resolvedProviderType: AgentProtocol.SupportedProviderType =
-            providerType || this.credentialStore.getActiveProvider();
-
-          const resolvedConfig = { ...(providerConfig || {}) };
-          let credentialSource: 'subscription' | 'byok' | 'local' = 'byok';
-          let modelToUse =
-            payload.model ||
-            resolvedConfig.model ||
-            this.credentialStore.getModel(resolvedProviderType);
-
-          if (resolvedProviderType === 'local') {
-            credentialSource = 'local';
-            if (!this.modelManagerService) {
-              throw new Error('Local model runtime manager is unavailable.');
-            }
-            const targetLocalModelId =
-              payload.model ||
-              resolvedConfig.model ||
-              (await this.modelManagerService.getCatalogSnapshot()).defaultModelId;
-            if (!targetLocalModelId) {
-              throw new Error('No local model selected or installed. Install a local model first.');
-            }
-            const rt = await this.modelManagerService.loadModel(targetLocalModelId);
-            const activeEndpoint = this.modelManagerService.getRuntimeManager().getActiveEndpoint();
-            if (!activeEndpoint || rt.status !== 'running') {
-              throw new Error(rt.error || 'Failed to start local inference runtime.');
-            }
-            resolvedConfig.baseURL = activeEndpoint.baseURL;
-            resolvedConfig.apiKey = activeEndpoint.apiKey;
-            modelToUse = targetLocalModelId;
-          } else {
-            if (!resolvedConfig.apiKey) {
-              const storedApiKey = this.credentialStore.getApiKey(resolvedProviderType);
-              if (storedApiKey) {
-                resolvedConfig.apiKey = storedApiKey;
-                credentialSource = 'byok';
-              } else if (
-                this.cachedEntitlements &&
-                this.cachedEntitlements.permittedCloudModels.includes(modelToUse)
-              ) {
-                throw new Error(
-                  `${resolvedProviderType.toUpperCase()} (${modelToUse}) uses BYOK (Bring Your Own Key) on desktop. Your ${this.cachedEntitlements.plan} plan permits this model, but no ${resolvedProviderType} API key is configured on this computer. Add your API key in AI Settings -> Providers & Credentials, or select a Local Offline Model.`
-                );
-              } else {
-                throw new Error(
-                  `No ${resolvedProviderType} BYOK API key is configured on this desktop host, and '${modelToUse}' is not unlocked on your current plan (${this.cachedEntitlements?.plan || 'UNVERIFIED'}). Configure your ${resolvedProviderType} API key in AI Settings or select an installed Local Offline Model.`
-                );
-              }
-            }
-
-            if (!resolvedConfig.baseURL) {
-              const storedBaseURL = this.credentialStore.getBaseURL(resolvedProviderType);
-              if (storedBaseURL) {
-                resolvedConfig.baseURL = storedBaseURL;
-              }
-            }
-          }
-
-          const sessionOptions = {
-            model: modelToUse,
-            ...(payload.options || {}),
-          };
-
-          // Execution host authorization: exchange the renderer token for an
-          // ephemeral, execution-bound delegation and verify it. For offline local
-          // model execution when Gateway is unreachable on the network, bind a
-          // local execution context derived from the verified local workspace & user.
-          let delegation: DelegationContext;
-          try {
-            delegation = await this.authorizeAgentExecution(
-              workspaceId,
-              accessToken || '',
-              orgId,
-              modelToUse,
-              credentialSource
-            );
-          } catch (authErr: any) {
-            const msg = String(authErr?.message || '');
-            const isOfflineLocalAllowed =
-              /Failed to connect to Gateway|Gateway URL is not configured|AGENT_HOST_SECRET is not configured|INTERNAL_PUBLIC_KEY is not configured|fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(
-                msg
-              );
-            if (resolvedProviderType === 'local' && (isOfflineLocalAllowed || !accessToken)) {
-              let sub = 'offline-local-user';
-              let org = orgId || 'offline-local-org';
-              try {
-                const payloadPart = (accessToken || '').split('.')[1];
-                if (payloadPart) {
-                  const decoded = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
-                  if (decoded?.sub) sub = String(decoded.sub);
-                  if (decoded?.org_id) org = String(decoded.org_id);
-                }
-              } catch {
-                // fallback offline local identity
-              }
-              delegation = {
-                executionId: randomUUID(),
-                userId: sub,
-                orgId: org,
-                scope: 'agent:execute',
-                jti: randomUUID(),
-              };
-            } else {
-              throw authErr;
-            }
-          }
+          const {
+            resolvedProviderType,
+            resolvedConfig,
+            sessionOptions,
+            delegation,
+          } = await this.prepareExecutionContext(payload);
 
           const createdAgentId = this.runtime.startAgent(
             workspaceId,
@@ -588,7 +496,367 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           return { cleared: true };
         },
       },
+      {
+        channel: Channels.Agent.GetProviderConnectionsRequest,
+        handler: async (_payload: void, ctx: IpcContext) => {
+          const connections = this.credentialStore.getProviderConnections();
+          const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connections,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ConnectProviderRequest,
+        handler: async (payload: ConnectProviderRequestPayload, ctx: IpcContext) => {
+          const connection = await this.credentialStore.connectProvider(payload);
+          const response: ResponseEnvelope<ProviderConnectionInfo> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connection,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.DisconnectProviderRequest,
+        handler: async (payload: DisconnectProviderRequestPayload, ctx: IpcContext) => {
+          const connections = this.credentialStore.disconnectProvider(payload.providerType);
+          const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connections,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.SetActiveUserRequest,
+        handler: async (payload: { userId?: string | null }, ctx: IpcContext) => {
+          this.credentialStore.setActiveUserId(payload?.userId);
+          const connections = this.credentialStore.getProviderConnections();
+          const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connections,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.StartOrchestrationRequest,
+        handler: async (
+          payload: StartRequestPayload & { limits?: Partial<AgentProtocol.OrchestrationLimits> },
+          ctx: IpcContext
+        ) => {
+          const {
+            resolvedProviderType,
+            resolvedConfig,
+            sessionOptions,
+            delegation,
+          } = await this.prepareExecutionContext(payload);
+
+          const agentId = payload.agentId || randomUUID();
+          const runId = randomUUID();
+          const provider = ProviderFactory.createProvider(resolvedProviderType, resolvedConfig);
+          const orchestrator = createWorkspaceOrchestrator({
+            checkpointDir: this.getCheckpointDir(),
+            router: this.sharedRouter,
+            sessionCtx: {
+              workspaceId: payload.workspaceId,
+              delegation,
+              providerType: resolvedProviderType,
+              providerConfig: resolvedConfig,
+              provider,
+              toolRegistry: this.runtime.getToolRegistry(),
+              capabilityBridge: this.capabilityBridge,
+              sessionOptions,
+              routingContext: {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              onSessionCreated: (s) => this.runtime.registerSession(s),
+              onSessionFinished: (id) => this.runtime.unregisterSession(id),
+              emitEvent: (agentEvent) => {
+                this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+              },
+            },
+          });
+
+          this.orchestrators.set(runId, orchestrator);
+          orchestrator
+            .startRun({
+              runId,
+              agentId,
+              workspaceId: payload.workspaceId,
+              conversationId: payload.conversationId,
+              objective: payload.prompt,
+              routingContext: {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              limits: payload.limits,
+            })
+            .catch((err) => {
+              console.error(`Orchestration run ${runId} failed:`, err);
+            });
+
+          const response: ResponseEnvelope<{ agentId: string; runId: string }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { agentId, runId },
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ResumeOrchestrationRequest,
+        handler: async (
+          payload: StartRequestPayload & { runId: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.runId) {
+            throw new Error('runId is required to resume orchestration');
+          }
+          const store = new ExecutionCheckpointStore(this.getCheckpointDir());
+          const existing = store.loadRun(payload.runId);
+          if (!existing) {
+            throw new Error(`Orchestration run '${payload.runId}' not found`);
+          }
+
+          const {
+            resolvedProviderType,
+            resolvedConfig,
+            sessionOptions,
+            delegation,
+          } = await this.prepareExecutionContext({
+            ...payload,
+            workspaceId: payload.workspaceId || existing.workspaceId,
+            prompt: payload.prompt || existing.objective,
+          });
+
+          const agentId = payload.agentId || existing.agentId || randomUUID();
+          const provider = ProviderFactory.createProvider(resolvedProviderType, resolvedConfig);
+          const orchestrator = createWorkspaceOrchestrator({
+            checkpointDir: this.getCheckpointDir(),
+            router: this.sharedRouter,
+            sessionCtx: {
+              workspaceId: existing.workspaceId,
+              delegation,
+              providerType: resolvedProviderType,
+              providerConfig: resolvedConfig,
+              provider,
+              toolRegistry: this.runtime.getToolRegistry(),
+              capabilityBridge: this.capabilityBridge,
+              sessionOptions,
+              routingContext: {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              onSessionCreated: (s) => this.runtime.registerSession(s),
+              onSessionFinished: (id) => this.runtime.unregisterSession(id),
+              emitEvent: (agentEvent) => {
+                this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+              },
+            },
+          });
+
+          this.orchestrators.set(payload.runId, orchestrator);
+          orchestrator
+            .resumeRun(
+              payload.runId,
+              {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              agentId
+            )
+            .catch((err) => {
+              console.error(`Orchestration resume ${payload.runId} failed:`, err);
+            });
+
+          const response: ResponseEnvelope<{ agentId: string; runId: string }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { agentId, runId: payload.runId },
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.GetOrchestrationRunRequest,
+        handler: async (payload: { runId: string }, ctx: IpcContext) => {
+          const active = this.orchestrators.get(payload.runId)?.getRun(payload.runId);
+          const run = active || new ExecutionCheckpointStore(this.getCheckpointDir()).loadRun(payload.runId);
+          const response: ResponseEnvelope<AgentProtocol.OrchestrationRunState | null> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: run,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ListOrchestrationRunsRequest,
+        handler: async (payload: { workspaceId?: string }, ctx: IpcContext) => {
+          const runs = new ExecutionCheckpointStore(this.getCheckpointDir()).listRuns(payload?.workspaceId);
+          const response: ResponseEnvelope<AgentProtocol.OrchestrationRunState[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: runs,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.CancelOrchestrationRequest,
+        handler: async (payload: { runId: string; pauseForResume?: boolean }, ctx: IpcContext) => {
+          const orchestrator = this.orchestrators.get(payload.runId);
+          const cancelled = orchestrator
+            ? orchestrator.cancelRun(payload.runId, Boolean(payload.pauseForResume))
+            : false;
+          const response: ResponseEnvelope<{ cancelled: boolean }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { cancelled },
+          };
+          return response;
+        },
+      },
     ];
+  }
+
+  private getCheckpointDir(): string {
+    return path.join(app.getPath('userData'), 'agent-checkpoints');
+  }
+
+  private async prepareExecutionContext(payload: StartRequestPayload): Promise<{
+    resolvedProviderType: AgentProtocol.SupportedProviderType;
+    resolvedConfig: any;
+    sessionOptions: any;
+    delegation: DelegationContext;
+  }> {
+    const { workspaceId, prompt, providerType, providerConfig, accessToken, orgId } = payload;
+
+    if (!workspaceId || !prompt) {
+      throw new Error('workspaceId and prompt are required to start an agent');
+    }
+    if (providerType !== 'local' && (!accessToken || typeof accessToken !== 'string')) {
+      throw new Error('A renderer access token is required to authorize agent execution');
+    }
+
+    const resolvedProviderType: AgentProtocol.SupportedProviderType =
+      providerType || this.credentialStore.getActiveProvider();
+
+    const resolvedConfig = { ...(providerConfig || {}) };
+    let credentialSource: 'subscription' | 'byok' | 'local' = 'byok';
+    let modelToUse =
+      payload.model ||
+      resolvedConfig.model ||
+      this.credentialStore.getModel(resolvedProviderType);
+
+    if (resolvedProviderType === 'local') {
+      credentialSource = 'local';
+      if (!this.modelManagerService) {
+        throw new Error('Local model runtime manager is unavailable.');
+      }
+      const targetLocalModelId =
+        payload.model ||
+        resolvedConfig.model ||
+        (await this.modelManagerService.getCatalogSnapshot()).defaultModelId;
+      if (!targetLocalModelId) {
+        throw new Error('No local model selected or installed. Install a local model first.');
+      }
+      const rt = await this.modelManagerService.loadModel(targetLocalModelId);
+      const activeEndpoint = this.modelManagerService.getRuntimeManager().getActiveEndpoint();
+      if (!activeEndpoint || rt.status !== 'running') {
+        throw new Error(rt.error || 'Failed to start local inference runtime.');
+      }
+      resolvedConfig.baseURL = activeEndpoint.baseURL;
+      resolvedConfig.apiKey = activeEndpoint.apiKey;
+      modelToUse = targetLocalModelId;
+    } else {
+      if (!resolvedConfig.apiKey) {
+        const storedApiKey = this.credentialStore.getApiKey(resolvedProviderType);
+        if (storedApiKey) {
+          resolvedConfig.apiKey = storedApiKey;
+          credentialSource = 'byok';
+        } else {
+          throw new Error(
+            `No API key configured for provider '${resolvedProviderType}' (${modelToUse}). Open AI Provider Connections in Settings to connect your ${resolvedProviderType} developer API key, or select an installed Local Offline Model.`
+          );
+        }
+      }
+
+      if (!resolvedConfig.baseURL) {
+        const storedBaseURL = this.credentialStore.getBaseURL(resolvedProviderType);
+        if (storedBaseURL) {
+          resolvedConfig.baseURL = storedBaseURL;
+        }
+      }
+    }
+
+    const sessionOptions = {
+      model: modelToUse,
+      ...(payload.options || {}),
+    };
+
+    let delegation: DelegationContext;
+    try {
+      delegation = await this.authorizeAgentExecution(
+        workspaceId,
+        accessToken || '',
+        orgId,
+        modelToUse,
+        credentialSource
+      );
+    } catch (authErr: any) {
+      const msg = String(authErr?.message || '');
+      const isOfflineLocalAllowed =
+        /Failed to connect to Gateway|Gateway URL is not configured|AGENT_HOST_SECRET is not configured|INTERNAL_PUBLIC_KEY is not configured|fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(
+          msg
+        );
+      if (resolvedProviderType === 'local' && (isOfflineLocalAllowed || !accessToken)) {
+        let sub = 'offline-local-user';
+        let org = orgId || 'offline-local-org';
+        try {
+          const payloadPart = (accessToken || '').split('.')[1];
+          if (payloadPart) {
+            const decoded = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+            if (decoded?.sub) sub = String(decoded.sub);
+            if (decoded?.org_id) org = String(decoded.org_id);
+          }
+        } catch {
+          // fallback offline local identity
+        }
+        delegation = {
+          executionId: randomUUID(),
+          userId: sub,
+          orgId: org,
+          scope: 'agent:execute',
+          jti: randomUUID(),
+        };
+      } else {
+        throw authErr;
+      }
+    }
+
+    return {
+      resolvedProviderType,
+      resolvedConfig,
+      sessionOptions,
+      delegation,
+    };
   }
 
   private buildSpecialistsStatusPayload(): AgentProtocol.SpecialistsStatusResponsePayload {

@@ -42,6 +42,9 @@ export namespace AgentProtocol {
     PlanUpdated = 'PlanUpdated',
     SpecialistDelegation = 'SpecialistDelegation',
     CommandExecutionUpdated = 'CommandExecutionUpdated',
+    OrchestrationUpdated = 'OrchestrationUpdated',
+    RoutingDecisionMade = 'RoutingDecisionMade',
+    InterAgentMessageSent = 'InterAgentMessageSent',
   }
 
   export type CommandExecutionOutcome =
@@ -214,7 +217,10 @@ export namespace AgentProtocol {
     | ToolApprovalRequestedEvent
     | PlanUpdatedEvent
     | SpecialistDelegationPayload
-    | CommandExecutionUpdatedEvent;
+    | CommandExecutionUpdatedEvent
+    | OrchestrationUpdatedEvent
+    | RoutingDecisionMadeEvent
+    | InterAgentMessageSentEvent;
 
   export interface AgentEventEnvelope {
     eventId: string;
@@ -424,5 +430,207 @@ export namespace AgentProtocol {
     registeredCount: number;
     specialists: SpecialistStatus[];
     error?: string;
+  }
+
+  // =========================================================================
+  // M10: Multi-Agent Orchestration, Dynamic Routing & Cross-Tenant Delegation
+  // =========================================================================
+
+  export type SpecialistRole =
+    | 'orchestrator'
+    | 'architect'
+    | 'researcher'
+    | 'developer'
+    | 'reviewer'
+    | 'tester'
+    | 'security'
+    | 'debugger';
+
+  export type ExecutionTarget =
+    | 'local_specialist'
+    | 'remote_mcp_specialist'
+    | 'cloud_specialist'
+    | 'primary_fallback'
+    | 'cross_tenant_delegate';
+
+  export interface RoutingCandidateScore {
+    specialistId: string;
+    role: SpecialistRole;
+    target: ExecutionTarget;
+    score: number;
+    available: boolean;
+    reasons: string[];
+    rejectedReason?: string;
+  }
+
+  export interface RoutingDecision {
+    taskId: string;
+    selectedSpecialistId: string;
+    selectedRole: SpecialistRole;
+    target: ExecutionTarget;
+    confidence: number;
+    rationale: string;
+    fallbackUsed: boolean;
+    candidates: RoutingCandidateScore[];
+    decidedAt: number;
+  }
+
+  export type OrchestrationPhase =
+    | 'planning'
+    | 'delegating'
+    | 'executing'
+    | 'integrating'
+    | 'verifying'
+    | 'reflecting'
+    | 'repairing'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'paused';
+
+  export type SubtaskStatus =
+    | 'pending'
+    | 'queued'
+    | 'running'
+    | 'awaiting_approval'
+    | 'completed'
+    | 'failed'
+    | 'reassigned'
+    | 'skipped'
+    | 'cancelled';
+
+  export interface OrchestrationSubtask {
+    id: string;
+    title: string;
+    description: string;
+    role: SpecialistRole;
+    dependsOn: string[];
+    targetFiles?: string[];
+    acceptanceCriteria?: string[];
+    status: SubtaskStatus;
+    routing?: RoutingDecision;
+    attempt: number;
+    maxAttempts: number;
+    assignedAgentId?: string;
+    startedAt?: number;
+    completedAt?: number;
+    resultSummary?: string;
+    artifactsModified?: string[];
+    verificationPassed?: boolean;
+    error?: string;
+  }
+
+  export interface InterAgentMessage {
+    id: string;
+    runId: string;
+    fromRole: SpecialistRole;
+    toRole: SpecialistRole;
+    fromAgentId: string;
+    toAgentId: string;
+    taskId: string;
+    kind:
+      | 'task_assignment'
+      | 'handoff'
+      | 'result'
+      | 'review_feedback'
+      | 'repair_request'
+      | 'escalation';
+    summary: string;
+    payload?: Record<string, unknown>;
+    timestamp: number;
+  }
+
+  export interface VerificationOutcome {
+    passed: boolean;
+    checks: Array<{
+      name: string;
+      passed: boolean;
+      details: string;
+    }>;
+    summary: string;
+    verifiedAt: number;
+  }
+
+  export interface OrchestrationLimits {
+    maxConcurrency: number;
+    maxDepth: number;
+    maxSubtasks: number;
+    maxRetriesPerSubtask: number;
+    maxTokenBudget: number;
+    subtaskTimeoutMs: number;
+  }
+
+  export interface OrchestrationRunState {
+    runId: string;
+    agentId: string;
+    workspaceId: string;
+    conversationId?: string;
+    objective: string;
+    phase: OrchestrationPhase;
+    subtasks: OrchestrationSubtask[];
+    messages: InterAgentMessage[];
+    verification?: VerificationOutcome;
+    limits: OrchestrationLimits;
+    tokensUsed: number;
+    replanCount: number;
+    resumable: boolean;
+    createdAt: number;
+    updatedAt: number;
+    error?: string;
+  }
+
+  export interface OrchestrationUpdatedEvent {
+    type: AgentEventType.OrchestrationUpdated;
+    agentId: string;
+    run: OrchestrationRunState;
+  }
+
+  export interface RoutingDecisionMadeEvent {
+    type: AgentEventType.RoutingDecisionMade;
+    agentId: string;
+    runId: string;
+    decision: RoutingDecision;
+  }
+
+  export interface InterAgentMessageSentEvent {
+    type: AgentEventType.InterAgentMessageSent;
+    agentId: string;
+    message: InterAgentMessage;
+  }
+
+  export interface CrossTenantConsentGrant {
+    consentId: string;
+    grantorOrgId: string;
+    granteeOrgId: string;
+    targetWorkspaceId: string;
+    allowedScopes: string[];
+    grantedByUserId: string;
+    expiresAt: number;
+    revokedAt?: number;
+    createdAt: number;
+  }
+
+  export interface CrossTenantDelegationRequest {
+    targetOrgId: string;
+    targetWorkspaceId: string;
+    consentId: string;
+    requestedScopes: string[];
+    purpose: string;
+    ttlSeconds?: number;
+  }
+
+  export interface CrossTenantDelegationAuditEntry {
+    auditId: string;
+    delegationId: string;
+    executionId: string;
+    sourceOrgId: string;
+    sourceUserId: string;
+    targetOrgId: string;
+    targetWorkspaceId: string;
+    consentId: string;
+    scopes: string[];
+    status: 'issued' | 'verified' | 'rejected' | 'revoked' | 'expired';
+    reason?: string;
+    timestamp: number;
   }
 }

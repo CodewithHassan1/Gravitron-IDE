@@ -1,6 +1,6 @@
 import Fastify, { FastifyRequest, FastifyReply } from 'fastify';
 import { AGLogger } from '@ag/logger';
-import { requireS2S, AGENT_EXECUTE_SCOPE } from '@ag/auth';
+import { requireS2S, requireCrossTenantDelegation, AGENT_EXECUTE_SCOPE } from '@ag/auth';
 import { importSPKI } from 'jose';
 import { randomUUID } from 'crypto';
 
@@ -103,6 +103,65 @@ const start = async () => {
       );
 
       return reply.send(authorization);
+    }
+  );
+
+  /**
+   * Independent downstream verification of a Gateway-issued cross-tenant
+   * delegation token. Enforces cryptographic signature, issuer, audience,
+   * expiration, target organization, target workspace, required scope, and
+   * Gateway revocation status.
+   */
+  fastify.post(
+    '/api/v1/orchestrator/cross-tenant/verify',
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const authHeader = request.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return reply.status(401).send({ error: 'Missing cross-tenant delegation token' });
+      }
+      const token = authHeader.split(' ')[1];
+      const body = (request.body || {}) as {
+        targetOrgId?: string;
+        targetWorkspaceId?: string;
+        requiredScope?: string;
+      };
+
+      try {
+        const claims = await requireCrossTenantDelegation(
+          token,
+          internalPublicKey,
+          'worker-ai',
+          body.targetOrgId,
+          body.targetWorkspaceId,
+          body.requiredScope
+        );
+
+        const gatewayUrl = process.env.GATEWAY_URL || 'http://localhost:3000';
+        const statusRes = await fetch(
+          `${gatewayUrl}/api/v1/agent/cross-tenant/status/${encodeURIComponent(claims.jti)}?consentId=${encodeURIComponent(claims.consent_id)}`
+        ).catch(() => null);
+        if (statusRes?.ok) {
+          const statusBody = (await statusRes.json()) as { revoked?: boolean };
+          if (statusBody.revoked) {
+            return reply.status(403).send({ error: 'Cross-tenant delegation has been revoked' });
+          }
+        }
+
+        return reply.send({
+          verified: true,
+          executionId: claims.execution_id,
+          sourceOrgId: claims.source_org_id,
+          sourceUserId: claims.source_user_id,
+          targetOrgId: claims.target_org_id,
+          targetWorkspaceId: claims.target_workspace_id,
+          consentId: claims.consent_id,
+          scopes: claims.scopes,
+          delegationId: claims.jti,
+        });
+      } catch (err: any) {
+        const code = err?.code === 16 ? 401 : 403;
+        return reply.status(code).send({ error: err?.message || 'Cross-tenant verification failed' });
+      }
     }
   );
 

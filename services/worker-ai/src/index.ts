@@ -11,6 +11,19 @@ export { AgentRouterTool } from './mcp/AgentRouterTool';
 export { SpecialistRegistry } from './mcp/SpecialistRegistry';
 export { SpecialistSecurity } from './mcp/SpecialistSecurity';
 export { SpecialistLifecycleManager } from './mcp/SpecialistLifecycleManager';
+export { DynamicSpecialistRouter } from './orchestration/DynamicSpecialistRouter';
+export type { SpecialistProfile, RoutingContext } from './orchestration/DynamicSpecialistRouter';
+export { ExecutionCheckpointStore } from './orchestration/ExecutionCheckpointStore';
+export { MultiAgentOrchestrator } from './orchestration/MultiAgentOrchestrator';
+export type {
+  SubtaskExecutionResult,
+  SubtaskExecutor,
+  PlanDecomposer,
+  VerificationRunner,
+  StartOrchestrationParams,
+} from './orchestration/MultiAgentOrchestrator';
+export { createWorkspaceOrchestrator } from './orchestration/AgentOrchestrationRunner';
+export type { OrchestrationSessionContext } from './orchestration/AgentOrchestrationRunner';
 export type {
   McpToolDefinition,
   McpInitializeResult,

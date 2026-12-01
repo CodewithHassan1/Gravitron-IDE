@@ -393,6 +393,46 @@ function registerCoreCommands() {
     },
   });
 
+  CommandRegistry.registerCommand({
+    id: 'workbench.action.showSourceControl',
+    title: 'Git: Show Source Control',
+    category: 'Git',
+    handler: () => {
+      useLayoutStore.getState().setSidebarOpen(true);
+      useLayoutStore.getState().setActiveActivity('source-control');
+    },
+  });
+
+  CommandRegistry.registerCommand({
+    id: 'workbench.action.showRunAndDebug',
+    title: 'Tasks: Show Run, Build & Tests',
+    category: 'Tasks',
+    handler: () => {
+      useLayoutStore.getState().setSidebarOpen(true);
+      useLayoutStore.getState().setActiveActivity('run-debug');
+    },
+  });
+
+  CommandRegistry.registerCommand({
+    id: 'workbench.action.showExtensions',
+    title: 'Extensions: Show Extensions',
+    category: 'Extensions',
+    handler: () => {
+      useLayoutStore.getState().setSidebarOpen(true);
+      useLayoutStore.getState().setActiveActivity('extensions');
+    },
+  });
+
+  CommandRegistry.registerCommand({
+    id: 'workbench.action.showSettingsPanel',
+    title: 'Preferences: Open IDE Settings Panel',
+    category: 'Preferences',
+    handler: () => {
+      useLayoutStore.getState().setSidebarOpen(true);
+      useLayoutStore.getState().setActiveActivity('settings');
+    },
+  });
+
   CommandRegistry.registerCommand(
     {
       id: 'workbench.action.gotoSymbol',
