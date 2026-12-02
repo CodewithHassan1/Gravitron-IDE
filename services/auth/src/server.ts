@@ -231,6 +231,8 @@ export default (router: ConnectRouter) => {
       current_jti: refreshHash,
       expires_at: Date.now() + 7 * 24 * 60 * 60 * 1000, // 7 days
     });
+    await redis.sadd(`user:sessions:${user.id}`, sid).catch(() => {});
+    await redis.expire(`user:sessions:${user.id}`, 7 * 24 * 60 * 60).catch(() => {});
 
     await db.transaction().execute(async (tx) => {
       await publishOutboxEvent(tx, 'User', user.id, 'auth.login', { sid });
@@ -345,24 +347,38 @@ export default (router: ConnectRouter) => {
 
   router.rpc(AuthService, AuthService.methods.resetPassword, async (req: any) => {
     const { token, newPassword } = req;
-    if (newPassword.length < 8)
+    if (!token || typeof token !== 'string') {
+      throw new ConnectError('Reset token is required', Code.InvalidArgument);
+    }
+    if (!newPassword || newPassword.length < 8)
       throw new ConnectError('Password must be at least 8 characters long', Code.InvalidArgument);
 
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    const userId = await redis.get(`reset:${tokenHash}`);
+    const userId = await redis.getdel(`reset:${tokenHash}`);
 
     if (!userId) {
+      const wasUsed = await redis.get(`reset:used:${tokenHash}`);
+      if (wasUsed) {
+        throw new ConnectError('This password reset link has already been used.', Code.FailedPrecondition);
+      }
       throw new ConnectError('Invalid or expired token', Code.InvalidArgument);
     }
 
-    // Atomic consumption
-    await redis.del(`reset:${tokenHash}`);
+    await redis.set(`reset:used:${tokenHash}`, '1', 'EX', 24 * 60 * 60);
 
     const hash = await PasswordService.hash(newPassword);
-    await db.updateTable('users').set({ password_hash: hash }).where('id', '=', userId).execute();
+    await db
+      .updateTable('users')
+      .set({ password_hash: hash, updated_at: new Date() })
+      .where('id', '=', userId)
+      .execute();
 
-    // In a real system, we would query Redis for all sessions for this user_id and revoke them.
-    // For this mock without a secondary index, we would need to store user sessions in a Set in Redis to revoke easily.
+    // Invalidate all existing sessions for this user
+    const sessionIds = await redis.smembers(`user:sessions:${userId}`).catch(() => []);
+    for (const sid of sessionIds) {
+      await SessionManager.revokeSession(sid).catch(() => {});
+    }
+    await redis.del(`user:sessions:${userId}`).catch(() => {});
 
     return {};
   });

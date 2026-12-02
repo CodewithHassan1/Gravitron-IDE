@@ -80,7 +80,7 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
             if (!res.ok) {
               throw new Error(body?.message || body?.error || 'Google Sign-In failed');
             }
-            login(body.user, body.accessToken, body.refreshToken);
+            login(body.accessToken, body.user, 'AUTHENTICATED', body.refreshToken);
             router.replace('/dashboard');
           })
           .catch((err: any) => {
@@ -107,7 +107,7 @@ export function DiagonalAuthExperience({ initialMode }: DiagonalAuthExperiencePr
           linkConfirmed,
         });
         if (result?.success && result?.accessToken && result?.user) {
-          login(result.user, result.accessToken, result.refreshToken);
+          login(result.accessToken, result.user, 'AUTHENTICATED', result.refreshToken);
           router.replace('/dashboard');
           return;
         }

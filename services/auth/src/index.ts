@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { fastifyConnectPlugin } from '@connectrpc/connect-fastify';
 import routes from './server';
 import { initKeys, getJWKS, issueAccessToken, generateRefreshToken, generateJTI } from './services/jwt';
+import { PasswordService } from './services/password';
 import { validateConfig } from '@ag/config';
 import { AGLogger } from '@ag/logger';
 import { db } from '@ag/database';
@@ -216,6 +217,8 @@ async function issueSessionTokensForUser(user: {
     current_jti: refreshHash,
     expires_at: Date.now() + 7 * 24 * 60 * 60 * 1000,
   });
+  await redis.sadd(`user:sessions:${user.id}`, sessionId).catch(() => {});
+  await redis.expire(`user:sessions:${user.id}`, 7 * 24 * 60 * 60).catch(() => {});
 
   return {
     accessToken,
@@ -507,6 +510,114 @@ fastify.get('/api/v1/auth/profile', async (request, reply) => {
     googleEmail: googleLink?.email || null,
     status: user.status,
   };
+});
+
+// ---------------------------------------------------------------------------
+// Password Recovery Validation, Completion & One-Time IDE Handoff Ticket
+// ---------------------------------------------------------------------------
+fastify.get('/api/v1/auth/reset-password/validate', async (request, reply) => {
+  const query = (request.query || {}) as { token?: string };
+  const rawToken = typeof query.token === 'string' ? query.token.trim() : '';
+  if (!rawToken) {
+    return reply.send({ status: 'missing', valid: false });
+  }
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const activeUserId = await redis.get(`reset:${tokenHash}`);
+  if (activeUserId) {
+    return reply.send({ status: 'valid', valid: true });
+  }
+  const used = await redis.get(`reset:used:${tokenHash}`);
+  if (used) {
+    return reply.send({ status: 'used', valid: false });
+  }
+  return reply.send({ status: 'invalid_or_expired', valid: false });
+});
+
+fastify.post('/api/v1/auth/reset-password/complete', async (request, reply) => {
+  const body = (request.body || {}) as { token?: string; newPassword?: string };
+  const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+  const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+  if (!rawToken) {
+    return reply.status(400).send({ code: 'TOKEN_MISSING', error: 'Reset token is required.' });
+  }
+  if (newPassword.length < 8) {
+    return reply.status(400).send({
+      code: 'WEAK_PASSWORD',
+      error: 'Password must be at least 8 characters long.',
+    });
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const userId = await redis.getdel(`reset:${tokenHash}`);
+
+  if (!userId) {
+    const used = await redis.get(`reset:used:${tokenHash}`);
+    if (used) {
+      return reply.status(400).send({
+        code: 'TOKEN_ALREADY_USED',
+        error: 'This password reset link has already been used. Request a new recovery email.',
+      });
+    }
+    return reply.status(400).send({
+      code: 'TOKEN_INVALID_OR_EXPIRED',
+      error: 'This password reset link is invalid or has expired. Request a new recovery email.',
+    });
+  }
+
+  await redis.set(`reset:used:${tokenHash}`, '1', 'EX', 24 * 60 * 60);
+
+  const hash = await PasswordService.hash(newPassword);
+  await db
+    .updateTable('users')
+    .set({ password_hash: hash, updated_at: new Date() })
+    .where('id', '=', userId)
+    .execute();
+
+  // Invalidate all existing sessions for this user after password reset
+  const sessionIds = await redis.smembers(`user:sessions:${userId}`).catch(() => []);
+  for (const sid of sessionIds) {
+    await SessionManager.revokeSession(sid).catch(() => {});
+  }
+  await redis.del(`user:sessions:${userId}`).catch(() => {});
+
+  // Mint a separate, short-lived (120s), single-use, random handoff ticket
+  const handoffTicket = crypto.randomBytes(32).toString('base64url');
+  const ticketHash = crypto.createHash('sha256').update(handoffTicket).digest('hex');
+  await redis.set(`handoff:${ticketHash}`, userId, 'EX', 120);
+
+  return reply.send({
+    success: true,
+    handoffTicket,
+    expiresInSeconds: 120,
+  });
+});
+
+fastify.post('/api/v1/auth/handoff/exchange', async (request, reply) => {
+  const body = (request.body || {}) as { ticket?: string };
+  const rawTicket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+  if (!rawTicket) {
+    return reply.status(400).send({ error: 'Handoff ticket is required.' });
+  }
+
+  const ticketHash = crypto.createHash('sha256').update(rawTicket).digest('hex');
+  const userId = await redis.getdel(`handoff:${ticketHash}`);
+  if (!userId) {
+    return reply.status(401).send({ error: 'Handoff ticket is invalid, expired, or already used.' });
+  }
+
+  const user = await db
+    .selectFrom('users')
+    .where('id', '=', userId)
+    .select(['id', 'email', 'role', 'display_name', 'status'])
+    .executeTakeFirst();
+
+  if (!user || user.status === 'DISABLED') {
+    return reply.status(403).send({ error: 'Account is unavailable or disabled.' });
+  }
+
+  const session = await issueSessionTokensForUser(user);
+  return reply.send({ ...session, authProvider: 'handoff' });
 });
 
 const start = async () => {

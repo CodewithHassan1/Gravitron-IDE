@@ -110,6 +110,7 @@ export const Channels = {
   Auth: {
     StartGoogleOAuthRequest: 'auth/startGoogleOAuthRequest',
     CancelGoogleOAuthRequest: 'auth/cancelGoogleOAuthRequest',
+    ExchangeHandoffTicketRequest: 'auth/exchangeHandoffTicketRequest',
   },
   Models: {
     GetCatalogSnapshotRequest: 'models/getCatalogSnapshotRequest',

@@ -111,8 +111,14 @@ export function resolveEndpointPolicy(
     return { policy: AUTH_RATE_LIMIT_POLICIES.forgotPassword, requiresAccount: true };
   }
 
-  // Reset Password
-  if (path === '/auth.v1.AuthService/ResetPassword' || path === '/api/v1/auth/resetPassword') {
+  // Reset Password & Handoff Exchange
+  if (
+    path === '/auth.v1.AuthService/ResetPassword' ||
+    path === '/api/v1/auth/resetPassword' ||
+    path === '/api/v1/auth/reset-password/validate' ||
+    path === '/api/v1/auth/reset-password/complete' ||
+    path === '/api/v1/auth/handoff/exchange'
+  ) {
     return { policy: AUTH_RATE_LIMIT_POLICIES.resetPassword, requiresAccount: false };
   }
 

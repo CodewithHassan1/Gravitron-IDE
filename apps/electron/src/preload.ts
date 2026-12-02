@@ -1197,6 +1197,15 @@ contextBridge.exposeInMainWorld('agApi', {
       const response = await ipcRenderer.invoke(Channels.Auth.CancelGoogleOAuthRequest, envelope);
       return unwrapIpcResponse<{ cancelled: boolean }>(response);
     },
+    exchangeHandoffTicket: async (ticket: string, gatewayUrl?: string) => {
+      const envelope: RequestEnvelope<{ ticket: string; gatewayUrl?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { ticket, gatewayUrl },
+      };
+      const response = await ipcRenderer.invoke(Channels.Auth.ExchangeHandoffTicketRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
     onDeepLink: (callback: (url: string) => void) => {
       const handler = (_event: any, payload: string) => {
         callback(payload);

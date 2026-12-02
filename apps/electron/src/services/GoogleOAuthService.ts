@@ -315,6 +315,48 @@ export class GoogleOAuthService implements IService, ILifecycleService, IIpcServ
     }
   }
 
+  public async exchangeHandoffTicket(
+    ticket: string,
+    gatewayUrlOverride?: string
+  ): Promise<GoogleOAuthResult> {
+    const cleanTicket = (ticket || '').trim();
+    if (!cleanTicket) {
+      return { success: false, error: 'Missing handoff ticket.' };
+    }
+    const gatewayUrl = this.resolveGatewayUrl(gatewayUrlOverride);
+    if (!gatewayUrl) {
+      return { success: false, error: 'Gateway URL is not configured.' };
+    }
+
+    try {
+      const res = await fetch(`${gatewayUrl}/api/v1/auth/handoff/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket: cleanTicket }),
+      });
+      const body = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok || !body?.accessToken || !body?.user) {
+        return {
+          success: false,
+          error: body?.error || `Handoff ticket exchange failed (${res.status}).`,
+        };
+      }
+      this.focusMainWindow();
+      return {
+        success: true,
+        user: body.user,
+        accessToken: body.accessToken,
+        refreshToken: body.refreshToken,
+        sessionId: body.sessionId,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Failed to exchange handoff ticket with Gateway.',
+      };
+    }
+  }
+
   public registerHandlers(): Array<{
     channel: string;
     handler: (payload: any, ctx: IpcContext) => Promise<any>;
@@ -344,6 +386,18 @@ export class GoogleOAuthService implements IService, ILifecycleService, IIpcServ
             version: ProtocolVersion.V1,
             requestId: ctx.requestId,
             payload: { cancelled: true },
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Auth.ExchangeHandoffTicketRequest,
+        handler: async (payload: { ticket: string; gatewayUrl?: string }, ctx: IpcContext) => {
+          const result = await this.exchangeHandoffTicket(payload?.ticket || '', payload?.gatewayUrl);
+          const response: ResponseEnvelope<GoogleOAuthResult> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: result,
           };
           return response;
         },

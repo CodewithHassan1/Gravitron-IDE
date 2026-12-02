@@ -1,5 +1,7 @@
 import Fastify, { FastifyRequest, FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
+import * as fs from 'fs';
+import * as path from 'path';
 import { validateConfig } from '@ag/config';
 import { AGError } from '@ag/errors';
 import { AGLogger } from '@ag/logger';
@@ -124,6 +126,9 @@ const PUBLIC_AUTH_ROUTES = [
   '/api/v1/auth/refresh',
   '/api/v1/auth/forgotPassword',
   '/api/v1/auth/resetPassword',
+  '/api/v1/auth/reset-password/validate',
+  '/api/v1/auth/reset-password/complete',
+  '/api/v1/auth/handoff/exchange',
   '/api/v1/auth/verifyEmail',
   '/api/v1/auth/resendVerification',
   '/api/v1/auth/google/config',
@@ -230,6 +235,452 @@ fastify.get('/login', async (request: FastifyRequest, reply: FastifyReply) => {
   }
   const text = await res.text().catch(() => 'OAuth callback failed.');
   return reply.status(res.status || 400).type('text/plain').send(text);
+});
+
+// Serve official Gravitron brand PNG assets for Gateway-hosted auth pages
+fastify.get('/brand/:filename', async (request: FastifyRequest, reply: FastifyReply) => {
+  const { filename } = request.params as { filename: string };
+  if (filename !== 'gravitron-logo.png' && filename !== 'gravitron-mark.png') {
+    return reply.status(404).send({ error: 'Asset not found' });
+  }
+  const candidates = [
+    path.resolve(__dirname, '../../../apps/frontend/public/brand', filename),
+    path.resolve(process.cwd(), 'apps/frontend/public/brand', filename),
+    path.resolve(process.cwd(), '../../apps/frontend/public/brand', filename),
+  ];
+  const filePath = candidates.find((p) => fs.existsSync(p));
+  if (!filePath) {
+    return reply.status(404).send({ error: 'Asset not found' });
+  }
+  reply.header('Content-Type', 'image/png');
+  reply.header('Cache-Control', 'public, max-age=86400');
+  return reply.send(fs.readFileSync(filePath));
+});
+
+// Hosted Password Reset Page (prevents 404 on email recovery links)
+fastify.get('/reset-password', async (_request: FastifyRequest, reply: FastifyReply) => {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reset your password — Gravitron IDE</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #05050a;
+      color: #f4f4f5;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      position: relative;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    .ambient-top {
+      position: fixed;
+      top: -180px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 760px;
+      height: 420px;
+      background: radial-gradient(ellipse at center, rgba(0, 85, 255, 0.20) 0%, rgba(0, 240, 255, 0.08) 42%, rgba(5, 5, 10, 0) 72%);
+      pointer-events: none;
+    }
+    .panel {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 440px;
+      background: rgba(11, 13, 24, 0.90);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-top: 1px solid rgba(0, 240, 255, 0.22);
+      border-radius: 18px;
+      padding: 2.25rem 2rem;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 36px rgba(0, 85, 255, 0.10);
+      backdrop-filter: blur(18px);
+    }
+    .brand-row {
+      display: flex;
+      justify-content: center;
+      margin-bottom: 1.5rem;
+    }
+    .brand-pill {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(255, 255, 255, 0.96);
+      padding: 0.45rem 0.95rem;
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    }
+    .brand-pill img {
+      height: 28px;
+      width: auto;
+      display: block;
+    }
+    h1 {
+      font-size: 1.375rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+      margin-bottom: 0.45rem;
+      text-align: center;
+    }
+    .subtitle {
+      font-size: 0.875rem;
+      color: #a1a1aa;
+      line-height: 1.5;
+      text-align: center;
+      margin-bottom: 1.5rem;
+    }
+    .field { margin-bottom: 1rem; }
+    .field label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 500;
+      color: #d4d4d8;
+      margin-bottom: 0.4rem;
+    }
+    .input-wrap { position: relative; }
+    .input-wrap input {
+      width: 100%;
+      background: #070912;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      padding: 0.7rem 2.6rem 0.7rem 0.85rem;
+      color: #ffffff;
+      font-size: 0.9rem;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .input-wrap input:focus {
+      border-color: rgba(0, 240, 255, 0.65);
+      box-shadow: 0 0 0 3px rgba(0, 240, 255, 0.14);
+    }
+    .toggle-btn {
+      position: absolute;
+      right: 0.65rem;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      color: #a1a1aa;
+      cursor: pointer;
+      font-size: 0.75rem;
+      font-family: 'JetBrains Mono', monospace;
+      padding: 0.25rem 0.35rem;
+    }
+    .toggle-btn:hover { color: #00f0ff; }
+    .reqs {
+      background: rgba(7, 9, 18, 0.7);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+      margin-bottom: 1.15rem;
+      font-size: 0.78rem;
+      color: #a1a1aa;
+    }
+    .req-item {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.3rem;
+    }
+    .req-item:last-child { margin-bottom: 0; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #52525b;
+      transition: background 0.15s ease;
+    }
+    .req-item.met { color: #6ee7b7; }
+    .req-item.met .dot { background: #10b981; }
+    .alert {
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+      font-size: 0.82rem;
+      line-height: 1.45;
+      margin-bottom: 1rem;
+    }
+    .alert-error {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.32);
+      color: #fca5a5;
+    }
+    .btn-primary {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.78rem 1.25rem;
+      border-radius: 10px;
+      border: none;
+      background: linear-gradient(90deg, #0055ff 0%, #0099ff 100%);
+      color: #ffffff;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      box-shadow: 0 8px 24px rgba(0, 85, 255, 0.28);
+      transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    .btn-primary:hover:not(:disabled) { opacity: 0.94; transform: translateY(-1px); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-secondary {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 0.75rem;
+      padding: 0.7rem 1.25rem;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: transparent;
+      color: #d4d4d8;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .btn-secondary:hover { background: rgba(255, 255, 255, 0.06); color: #ffffff; }
+    .state-box { text-align: center; }
+    .state-icon {
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 1rem;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.25rem;
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .icon-ok { background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.35); color: #34d399; }
+    .icon-err { background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #f87171; }
+    .hidden { display: none; }
+    .mono-note {
+      margin-top: 1.15rem;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      color: #71717a;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-top"></div>
+  <main class="panel">
+    <div class="brand-row">
+      <div class="brand-pill">
+        <img src="/brand/gravitron-logo.png" alt="Gravitron IDE" />
+      </div>
+    </div>
+
+    <div id="state-loading" class="state-box">
+      <h1>Validating recovery link</h1>
+      <p class="subtitle">Checking your password-reset request...</p>
+    </div>
+
+    <div id="state-invalid" class="state-box hidden">
+      <div class="state-icon icon-err">!</div>
+      <h1 id="invalid-title">Recovery link invalid or expired</h1>
+      <p id="invalid-msg" class="subtitle">
+        This password recovery link is invalid or has expired. Request a new recovery email from Gravitron IDE.
+      </p>
+      <a href="gravitron://auth/forgot-password" class="btn-primary">Open Gravitron IDE</a>
+    </div>
+
+    <div id="state-form" class="hidden">
+      <h1>Reset your password</h1>
+      <p class="subtitle">Choose a new password for your Gravitron account.</p>
+
+      <div id="form-error" class="alert alert-error hidden" role="alert"></div>
+
+      <form id="reset-form" novalidate>
+        <div class="field">
+          <label for="new-password">New Password</label>
+          <div class="input-wrap">
+            <input id="new-password" type="password" autocomplete="new-password" placeholder="Minimum 8 characters" required minlength="8" />
+            <button type="button" class="toggle-btn" data-target="new-password">SHOW</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="confirm-password">Confirm Password</label>
+          <div class="input-wrap">
+            <input id="confirm-password" type="password" autocomplete="new-password" placeholder="Re-enter new password" required minlength="8" />
+            <button type="button" class="toggle-btn" data-target="confirm-password">SHOW</button>
+          </div>
+        </div>
+
+        <div class="reqs">
+          <div id="req-len" class="req-item"><span class="dot"></span><span>At least 8 characters</span></div>
+          <div id="req-match" class="req-item"><span class="dot"></span><span>Passwords match</span></div>
+        </div>
+
+        <button id="submit-btn" type="submit" class="btn-primary" disabled>Reset Password</button>
+      </form>
+    </div>
+
+    <div id="state-success" class="state-box hidden">
+      <div class="state-icon icon-ok">&#10003;</div>
+      <h1>Your password has been reset successfully.</h1>
+      <p class="subtitle">
+        Your Gravitron account is ready. Return to Gravitron IDE to continue.
+      </p>
+      <a id="open-ide-btn" href="gravitron://auth/signin" class="btn-primary">Open Gravitron IDE</a>
+      <a href="gravitron://auth/signin" class="btn-secondary">Back to Sign In</a>
+      <div class="mono-note">Single-use session handoff expires in 120 seconds.</div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var token = (params.get('token') || '').trim();
+      var elLoading = document.getElementById('state-loading');
+      var elInvalid = document.getElementById('state-invalid');
+      var elForm = document.getElementById('state-form');
+      var elSuccess = document.getElementById('state-success');
+      var elInvalidTitle = document.getElementById('invalid-title');
+      var elInvalidMsg = document.getElementById('invalid-msg');
+      var elError = document.getElementById('form-error');
+      var elPw1 = document.getElementById('new-password');
+      var elPw2 = document.getElementById('confirm-password');
+      var elReqLen = document.getElementById('req-len');
+      var elReqMatch = document.getElementById('req-match');
+      var elSubmit = document.getElementById('submit-btn');
+      var elOpenIde = document.getElementById('open-ide-btn');
+      var submitting = false;
+
+      function showOnly(section) {
+        elLoading.classList.add('hidden');
+        elInvalid.classList.add('hidden');
+        elForm.classList.add('hidden');
+        elSuccess.classList.add('hidden');
+        section.classList.remove('hidden');
+      }
+
+      function showInvalid(title, msg) {
+        elInvalidTitle.textContent = title;
+        elInvalidMsg.textContent = msg;
+        showOnly(elInvalid);
+      }
+
+      document.querySelectorAll('.toggle-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var input = document.getElementById(btn.getAttribute('data-target'));
+          if (!input) return;
+          var isPw = input.type === 'password';
+          input.type = isPw ? 'text' : 'password';
+          btn.textContent = isPw ? 'HIDE' : 'SHOW';
+        });
+      });
+
+      function updateReqs() {
+        var v1 = elPw1.value || '';
+        var v2 = elPw2.value || '';
+        var lenOk = v1.length >= 8;
+        var matchOk = lenOk && v1 === v2;
+        elReqLen.classList.toggle('met', lenOk);
+        elReqMatch.classList.toggle('met', matchOk);
+        elSubmit.disabled = submitting || !lenOk || !matchOk;
+      }
+
+      elPw1.addEventListener('input', updateReqs);
+      elPw2.addEventListener('input', updateReqs);
+
+      if (!token) {
+        showInvalid('Missing recovery token', 'No password-reset token was supplied in this link. Request a new recovery email from Gravitron IDE.');
+        return;
+      }
+
+      fetch('/api/v1/auth/reset-password/validate?token=' + encodeURIComponent(token))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data && data.valid) {
+            showOnly(elForm);
+            updateReqs();
+          } else if (data && data.status === 'used') {
+            showInvalid('Recovery link already used', 'This password-reset link has already been used. Request a new recovery email if you need to reset again.');
+          } else {
+            showInvalid('Recovery link invalid or expired', 'This password recovery link is invalid or has expired. Request a new recovery email from Gravitron IDE.');
+          }
+        })
+        .catch(function () {
+          showInvalid('Unable to verify link', 'Could not reach the Gravitron authentication server. Please retry in a moment.');
+        });
+
+      document.getElementById('reset-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (submitting) return;
+        elError.classList.add('hidden');
+        var pw1 = elPw1.value || '';
+        var pw2 = elPw2.value || '';
+        if (pw1.length < 8) {
+          elError.textContent = 'Password must be at least 8 characters long.';
+          elError.classList.remove('hidden');
+          return;
+        }
+        if (pw1 !== pw2) {
+          elError.textContent = 'Passwords do not match.';
+          elError.classList.remove('hidden');
+          return;
+        }
+        submitting = true;
+        elSubmit.disabled = true;
+        elSubmit.textContent = 'Resetting Password...';
+
+        fetch('/api/v1/auth/reset-password/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: token, newPassword: pw1 })
+        })
+          .then(function (res) {
+            return res.json().then(function (body) { return { ok: res.ok, body: body }; });
+          })
+          .then(function (res) {
+            if (!res.ok || !res.body || !res.body.success) {
+              if (res.body && res.body.code === 'TOKEN_ALREADY_USED') {
+                showInvalid('Recovery link already used', res.body.error || 'This password-reset link has already been used.');
+                return;
+              }
+              if (res.body && res.body.code === 'TOKEN_INVALID_OR_EXPIRED') {
+                showInvalid('Recovery link invalid or expired', res.body.error || 'This password-reset link is invalid or expired.');
+                return;
+              }
+              throw new Error((res.body && res.body.error) || 'Failed to reset password.');
+            }
+            if (res.body.handoffTicket) {
+              elOpenIde.href = 'gravitron://auth/callback?ticket=' + encodeURIComponent(res.body.handoffTicket);
+            }
+            showOnly(elSuccess);
+          })
+          .catch(function (err) {
+            elError.textContent = (err && err.message) || 'Network error while resetting password. Please try again.';
+            elError.classList.remove('hidden');
+            submitting = false;
+            elSubmit.textContent = 'Reset Password';
+            updateReqs();
+          });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+  reply.header('Content-Type', 'text/html; charset=utf-8');
+  reply.header('Cache-Control', 'no-store');
+  return reply.send(html);
 });
 
 fastify.get('/verify-email', async (request: FastifyRequest, reply: FastifyReply) => {

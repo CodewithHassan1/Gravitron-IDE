@@ -301,12 +301,21 @@ app.whenReady().then(() => {
 
   host.start();
 
-  // Forward cold-start deep-link if launched via gravitron:// protocol
+  // Forward cold-start deep-link once the main window finishes loading
   const initialDeepLink = process.argv.find((arg) => arg.startsWith('gravitron://'));
   if (initialDeepLink) {
-    setTimeout(() => {
-      windowService.broadcast('ag:deep-link', initialDeepLink);
-    }, 1500);
+    const win = windowService.getMainWindow();
+    if (win) {
+      win.webContents.once('did-finish-load', () => {
+        setTimeout(() => {
+          windowService.broadcast('ag:deep-link', initialDeepLink);
+        }, 350);
+      });
+    } else {
+      setTimeout(() => {
+        windowService.broadcast('ag:deep-link', initialDeepLink);
+      }, 2000);
+    }
   }
 });
 
