@@ -224,7 +224,7 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
     expect(JSON.stringify(updatedConfig)).not.toContain('sk-new-openai-key');
   });
 
-  it('fails with clear error when no API key is configured for unconfigured provider', async () => {
+  it('fails with subscription-first error when unconfigured provider has no active subscription or API key', async () => {
     vi.resetModules();
     delete process.env.OPENAI_API_KEY;
     const { AgentIpcService } = await import('../AgentIpcService');
@@ -251,7 +251,7 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
         },
         { requestId: 'req-openai-1' } as any
       )
-    ).rejects.toThrow("No API key configured for provider 'openai'");
+    ).rejects.toThrow('OpenAI is not connected. Connect an eligible subscription or API key');
   });
 
   it('exposes AgentRouter specialist status, discovery, and allowlist-enforced enable/disable via IPC', async () => {

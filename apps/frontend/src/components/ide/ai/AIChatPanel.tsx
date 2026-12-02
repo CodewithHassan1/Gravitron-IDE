@@ -1407,16 +1407,49 @@ export function AIChatPanel() {
                     </button>
                   )}
                   {(activeError.toLowerCase().includes('api key') ||
-                    activeError.toLowerCase().includes('provider')) && (
+                    activeError.toLowerCase().includes('provider') ||
+                    activeError.toLowerCase().includes('subscription') ||
+                    activeError.toLowerCase().includes('quota') ||
+                    activeError.includes('429') ||
+                    activeError.includes('402')) && (
                     <button
                       type="button"
                       onClick={() => handleOpenSettings('providers')}
                       className="px-2.5 py-1 rounded-lg bg-primary/20 hover:bg-primary/30 text-primary text-[11px] font-medium border border-primary/40 transition-colors inline-flex items-center space-x-1"
                     >
                       <KeyRound className="w-3 h-3" />
-                      <span>Configure Provider & API Key</span>
+                      <span>Manage Subscriptions & Providers</span>
                     </button>
                   )}
+                  {(activeError.includes('429') ||
+                    activeError.includes('402') ||
+                    activeError.toLowerCase().includes('quota') ||
+                    activeError.toLowerCase().includes('usage limit') ||
+                    activeError.toLowerCase().includes('rate limit')) &&
+                    (() => {
+                      const installedLocal = localSnapshot?.models.find(
+                        (m) => m.installState === 'installed'
+                      );
+                      if (!installedLocal) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedProvider('local');
+                            setSelectedModel(installedLocal.entry.id);
+                            setErrorMessage(null);
+                            setError(null);
+                            void modelManager
+                              .loadModel(installedLocal.entry.id)
+                              .then(() => refreshLocalModels());
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-950/70 hover:bg-emerald-900/70 text-emerald-200 text-[11px] font-medium border border-emerald-700/60 transition-colors inline-flex items-center space-x-1"
+                        >
+                          <HardDrive className="w-3 h-3" />
+                          <span>Switch to Local ({installedLocal.entry.name})</span>
+                        </button>
+                      );
+                    })()}
                 </div>
               </div>
             </div>
@@ -1716,76 +1749,103 @@ export function AIChatPanel() {
                       ] as const
                     ).map(({ key, label }) => {
                       const conn = providerConnections.find((c) => c.providerType === key);
-                      const hasByok = Boolean(
-                        conn?.status === 'connected' ||
-                          providerConfig?.providers.find((p) => p.type === key)?.isConfigured
+                      const legacyConfigured = Boolean(
+                        providerConfig?.providers.find((p) => p.type === key)?.isConfigured
                       );
+                      const isBlockedStatus =
+                        conn?.status === 'unsupported_subscription_auth' ||
+                        conn?.status === 'usage_limit_reached' ||
+                        conn?.status === 'auth_expired' ||
+                        conn?.status === 'invalid_credentials';
+                      const executableReady = Boolean(
+                        conn?.status === 'connected' || (!conn && legacyConfigured) || (legacyConfigured && !isBlockedStatus && conn?.authMethod === 'api_key')
+                      );
+                      const routeBadge =
+                        conn?.status === 'connected'
+                          ? conn.authMethod === 'chatgpt_oauth' || conn.authMethod === 'google_cloud_adc'
+                            ? 'Subscription'
+                            : 'API Key'
+                          : conn?.status === 'usage_limit_reached'
+                            ? 'Quota Reached'
+                            : conn?.status === 'unsupported_subscription_auth'
+                              ? conn.subscription?.tierDisplayName || 'Consumer Tier'
+                              : legacyConfigured && !isBlockedStatus
+                                ? 'API Key'
+                                : 'Not connected';
+
                       const modelsToShow =
-                        conn?.status === 'connected' && conn.availableModels.length > 0
+                        executableReady && conn?.availableModels?.length
                           ? conn.availableModels.slice(0, 8)
-                          : DEFAULT_MODELS[key];
+                          : executableReady
+                            ? DEFAULT_MODELS[key]
+                            : [];
+
                       return (
                         <div key={key} className="space-y-0.5 pt-1 border-t border-zinc-800">
-                          <div className="px-2 py-0.5 text-[10px] text-zinc-400 font-semibold flex items-center justify-between">
-                            <span>{label}</span>
-                            {hasByok ? (
-                              <span className="text-[9px] px-1 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/50">
-                                Connected
-                              </span>
-                            ) : (
-                              <span className="text-[9px] px-1 rounded bg-zinc-900 text-zinc-500 border border-zinc-800">
-                                Not connected
-                              </span>
-                            )}
+                          <div className="px-2 py-0.5 text-[10px] text-zinc-400 font-semibold flex items-center justify-between gap-1">
+                            <span className="truncate">{label}</span>
+                            <span
+                              className={cn(
+                                'text-[9px] px-1 rounded border shrink-0',
+                                executableReady
+                                  ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/50'
+                                  : conn?.status === 'usage_limit_reached' || conn?.status === 'unsupported_subscription_auth'
+                                    ? 'bg-amber-950/60 text-amber-300 border-amber-800/50'
+                                    : 'bg-zinc-900 text-zinc-500 border-zinc-800'
+                              )}
+                            >
+                              {routeBadge}
+                            </span>
                           </div>
-                          {modelsToShow.map((m) => {
-                            const executableReady = hasByok;
-                            const isSelected =
-                              selectedProvider === key && selectedModel === m;
-                            return (
-                              <button
-                                key={m}
-                                onClick={() => {
-                                  if (!executableReady) {
+                          {modelsToShow.length > 0 ? (
+                            modelsToShow.map((m) => {
+                              const isSelected = selectedProvider === key && selectedModel === m;
+                              return (
+                                <button
+                                  key={m}
+                                  onClick={() => {
+                                    setSelectedProvider(key);
+                                    setSelectedModel(m);
                                     setIsModelPickerOpen(false);
-                                    handleOpenSettings('providers');
-                                    return;
-                                  }
-                                  setSelectedProvider(key);
-                                  setSelectedModel(m);
-                                  setIsModelPickerOpen(false);
-                                }}
-                                title={
-                                  executableReady
-                                    ? `Ready via verified ${label} connection`
-                                    : `${label} is not connected. Connect your ${label} developer API key in AI Provider Connections.`
-                                }
-                                className={cn(
-                                  'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
-                                  isSelected
-                                    ? 'bg-primary/20 text-primary font-medium'
-                                    : executableReady
-                                      ? 'text-zinc-300 hover:bg-zinc-800'
-                                      : 'text-zinc-500 hover:bg-zinc-800/60'
-                                )}
-                              >
-                                <span className="truncate">{MODEL_FRIENDLY_NAMES[m] || m}</span>
-                                <span className="flex items-center space-x-1 shrink-0">
-                                  {!executableReady && (
-                                    <span className="inline-flex items-center space-x-0.5 text-[9px] px-1 py-0.2 rounded border bg-zinc-900 text-zinc-400 border-zinc-700">
-                                      <KeyRound className="w-2.5 h-2.5" />
-                                      <span>Connect</span>
-                                    </span>
+                                  }}
+                                  title={`Ready via ${routeBadge} (${conn?.subscription?.tierDisplayName || label})`}
+                                  className={cn(
+                                    'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
+                                    isSelected
+                                      ? 'bg-primary/20 text-primary font-medium'
+                                      : 'text-zinc-300 hover:bg-zinc-800'
                                   )}
-                                  {isSelected && <Check className="w-3 h-3 text-primary" />}
-                                </span>
-                              </button>
-                            );
-                          })}
+                                >
+                                  <span className="truncate">{MODEL_FRIENDLY_NAMES[m] || m}</span>
+                                  <span className="flex items-center space-x-1 shrink-0">
+                                    {isSelected && <Check className="w-3 h-3 text-primary" />}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsModelPickerOpen(false);
+                                handleOpenSettings('providers');
+                              }}
+                              className="w-full text-left px-2 py-1 rounded-md text-[10px] text-zinc-400 hover:bg-zinc-800/80 flex items-center justify-between gap-1"
+                            >
+                              <span className="truncate">
+                                {conn?.status === 'unsupported_subscription_auth'
+                                  ? `${conn.subscription?.tierDisplayName || label}: Connect API Key / Code Assist`
+                                  : conn?.status === 'usage_limit_reached'
+                                    ? 'Subscription quota exhausted — switch or use API key'
+                                    : `Connect ${label} Subscription or API Key...`}
+                              </span>
+                              <KeyRound className="w-2.5 h-2.5 shrink-0 text-zinc-500" />
+                            </button>
+                          )}
                         </div>
                       );
                     })}
-                    {/* Configure Providers & API Keys Link */}
+                    {/* Configure Subscriptions & Providers Link */}
                     <div className="pt-1 border-t border-zinc-800">
                       <button
                         type="button"
@@ -1794,24 +1854,42 @@ export function AIChatPanel() {
                       >
                         <span className="flex items-center space-x-1.5">
                           <KeyRound className="w-3 h-3" />
-                          <span>Configure Providers & Keys</span>
+                          <span>Subscriptions & Providers</span>
                         </span>
-                        {providerConfig && (
-                          <span
-                            className={cn(
-                              'text-[9px] px-1.5 py-0.5 rounded',
-                              providerConfig.providers.find((p) => p.type === selectedProvider)
-                                ?.isConfigured
-                                ? 'bg-emerald-950 text-emerald-300'
-                                : 'bg-amber-950 text-amber-300'
-                            )}
-                          >
-                            {providerConfig.providers.find((p) => p.type === selectedProvider)
-                              ?.isConfigured
-                              ? 'Ready'
-                              : 'Key needed'}
-                          </span>
-                        )}
+                        {(() => {
+                          const activeConn = providerConnections.find(
+                            (c) => c.providerType === selectedProvider
+                          );
+                          const ready =
+                            selectedProvider === 'local' ||
+                            activeConn?.status === 'connected' ||
+                            Boolean(
+                              !activeConn &&
+                                providerConfig?.providers.find((p) => p.type === selectedProvider)
+                                  ?.isConfigured
+                            );
+                          return (
+                            <span
+                              className={cn(
+                                'text-[9px] px-1.5 py-0.5 rounded',
+                                ready
+                                  ? 'bg-emerald-950 text-emerald-300'
+                                  : 'bg-amber-950 text-amber-300'
+                              )}
+                            >
+                              {selectedProvider === 'local'
+                                ? 'Local'
+                                : activeConn?.status === 'connected'
+                                  ? activeConn.authMethod === 'chatgpt_oauth' ||
+                                    activeConn.authMethod === 'google_cloud_adc'
+                                    ? 'Subscription'
+                                    : 'API Ready'
+                                  : ready
+                                    ? 'Ready'
+                                    : 'Setup needed'}
+                            </span>
+                          );
+                        })()}
                       </button>
                     </div>
                   </div>

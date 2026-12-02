@@ -1,10 +1,47 @@
 export type CloudProviderId = 'gemini' | 'openai' | 'anthropic';
 
+export type ProviderAccessLayer =
+  | 'identity_auth'
+  | 'consumer_subscription'
+  | 'official_third_party_subscription'
+  | 'developer_api'
+  | 'local_model';
+
 export type ProviderAuthMethod =
   | 'api_key'
+  | 'google_ai_oauth'
   | 'google_cloud_adc'
   | 'chatgpt_oauth'
+  | 'anthropic_linked_billing'
   | 'local_runtime';
+
+export type SubscriptionOrigin =
+  | 'direct'
+  | 'partner_jio'
+  | 'partner_edu'
+  | 'partner_other'
+  | 'workspace_org'
+  | 'developer_platform'
+  | 'unknown';
+
+export interface SubscriptionEntitlementInfo {
+  tierId: string;
+  tierDisplayName: string;
+  origin: SubscriptionOrigin;
+  originLabel?: string;
+  active: boolean;
+  expiresAt?: string;
+  thirdPartyExecutionPermitted: boolean;
+  executionRoute: ProviderAccessLayer;
+  explanation: string;
+}
+
+export interface GoogleMatrixEntry {
+  id: string;
+  label: string;
+  thirdPartyPermitted: boolean;
+  supportedRoute: string;
+}
 
 export type ProviderConnectionStatus =
   | 'not_connected'
@@ -29,10 +66,14 @@ export interface ProviderConnectionInfo {
   displayName: string;
   status: ProviderConnectionStatus;
   authMethod: ProviderAuthMethod | null;
+  accessLayer: ProviderAccessLayer | null;
   supportedAuthMethods: ProviderAuthMethod[];
   accountIdentity?: string;
   keyHint?: string;
   projectId?: string;
+  organizationName?: string;
+  subscription?: SubscriptionEntitlementInfo;
+  googleSubscriptionMatrix?: GoogleMatrixEntry[];
   availableModels: string[];
   usage?: ProviderUsageSummary;
   lastValidatedAt?: number;
@@ -49,6 +90,10 @@ export interface ConnectProviderRequestPayload {
   baseURL?: string;
   projectId?: string;
   model?: string;
+  gatewayUrl?: string;
+  /** Optional verified partner/entitlement assertion metadata */
+  partnerHint?: SubscriptionOrigin;
+  planHint?: string;
 }
 
 export interface DisconnectProviderRequestPayload {

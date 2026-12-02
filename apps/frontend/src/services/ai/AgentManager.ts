@@ -298,6 +298,16 @@ export class AgentManager {
     return await api.connectProvider(payload);
   }
 
+  async connectProviderOAuth(payload: any): Promise<any> {
+    const api = this.ensureAvailable('connectProviderOAuth');
+    return await api.connectProviderOAuth(payload);
+  }
+
+  async cancelProviderOAuth(): Promise<{ cancelled: boolean }> {
+    if (!this.isAvailable()) return { cancelled: false };
+    return (await (window as any).agApi?.agent?.cancelProviderOAuth?.()) || { cancelled: false };
+  }
+
   async disconnectProvider(providerType: string): Promise<any[]> {
     const api = this.ensureAvailable('disconnectProvider');
     return await api.disconnectProvider(providerType);

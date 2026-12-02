@@ -22,6 +22,10 @@ import {
   Trash2,
   HardDrive,
   Crown,
+  Globe,
+  Check,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { ModelMarketplaceView } from '../models/ModelMarketplaceView';
 import { useModelStore } from '@/stores/useModelStore';
@@ -100,8 +104,14 @@ export function AgentSettingsView({
   const providerConnections = useModelStore((s) => s.providerConnections);
   const refreshProviderConnections = useModelStore((s) => s.refreshProviderConnections);
   const connectProvider = useModelStore((s) => s.connectProvider);
+  const connectProviderOAuth = useModelStore((s) => s.connectProviderOAuth);
+  const cancelProviderOAuth = useModelStore((s) => s.cancelProviderOAuth);
   const disconnectProvider = useModelStore((s) => s.disconnectProvider);
   const [connectingProvider, setConnectingProvider] = useState<boolean>(false);
+  const [connectingOAuth, setConnectingOAuth] = useState<boolean>(false);
+  const [showDeveloperApiKey, setShowDeveloperApiKey] = useState<boolean>(false);
+  const [showGoogleMatrix, setShowGoogleMatrix] = useState<boolean>(false);
+  const [codeAssistProjectInput, setCodeAssistProjectInput] = useState<string>('');
 
   useEffect(() => {
     if (agentManager.isAvailable()) {
@@ -517,19 +527,19 @@ export function AgentSettingsView({
         </div>
       )}
 
-      {/* 1. PROVIDERS & CREDENTIALS */}
+      {/* 1. PROVIDERS & SUBSCRIPTIONS (SUBSCRIPTION-FIRST) */}
       {section === 'providers' && (
         <div className="space-y-4">
           <div className="space-y-1">
             <h3 className="text-base font-semibold text-foreground flex items-center space-x-2">
-              <KeyRound className="w-4 h-4 text-primary" />
-              <span>AI Provider Connections</span>
+              <Crown className="w-4 h-4 text-primary" />
+              <span>AI Subscriptions & Provider Connections</span>
             </h3>
             <p className="text-xs text-muted-foreground">
-              Connect your Google Gemini, OpenAI, and Anthropic Claude developer accounts. Credentials
-              are encrypted in the Electron main process and never exposed to renderer JavaScript.
-              Gravitron does not sell AI subscriptions—model availability reflects your verified
-              provider connections.
+              Connect your Google AI, ChatGPT, or Anthropic accounts first. Gravitron strictly separates
+              provider identity, consumer benefits (including partner bundles like Jio), authorized
+              subscription execution, Developer API keys, and Local Offline models—and never silently falls
+              back to paid API billing when a subscription limit is reached.
             </p>
           </div>
 
@@ -546,7 +556,8 @@ export function AgentSettingsView({
                   : type === 'openai'
                     ? 'OpenAI'
                     : 'Anthropic Claude');
-              const status = conn?.status || (meta?.isConfigured ? 'requires_attention' : 'not_connected');
+              const status =
+                conn?.status || (meta?.isConfigured ? 'requires_attention' : 'not_connected');
               const isSelected = selectedProvider === type;
 
               const statusBadgeClass =
@@ -568,8 +579,16 @@ export function AgentSettingsView({
                 invalid_credentials: 'Invalid credentials',
                 provider_unavailable: 'Provider unavailable',
                 usage_limit_reached: 'Usage limit reached',
-                unsupported_subscription_auth: 'Unsupported subscription auth',
+                unsupported_subscription_auth: 'Consumer / restricted tier',
                 requires_attention: 'Requires attention',
+              };
+
+              const layerLabel: Record<string, string> = {
+                identity_auth: 'Identity Only',
+                consumer_subscription: 'Consumer Tier',
+                official_third_party_subscription: 'Subscription Auth',
+                developer_api: 'Developer API',
+                local_model: 'Local Model',
               };
 
               return (
@@ -595,6 +614,28 @@ export function AgentSettingsView({
                     </span>
                   </div>
                   <div className="text-[10px] text-muted-foreground space-y-0.5">
+                    {conn?.subscription && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="font-medium text-foreground">
+                          {conn.subscription.tierDisplayName}
+                        </span>
+                        {conn.subscription.originLabel && (
+                          <span className="px-1 py-0.2 rounded bg-zinc-800/90 text-zinc-300 border border-zinc-700/60 text-[9px]">
+                            {conn.subscription.originLabel}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {conn?.accessLayer && (
+                      <div className="text-[10px] text-zinc-400">
+                        Route: <span className="text-zinc-200">{layerLabel[conn.accessLayer] || conn.accessLayer}</span>
+                      </div>
+                    )}
+                    {conn?.accountIdentity && (
+                      <div className="truncate">
+                        Account: <span className="text-foreground">{conn.accountIdentity}</span>
+                      </div>
+                    )}
                     {conn?.keyHint && (
                       <div>
                         Key: <span className="font-mono text-foreground">{conn.keyHint}</span>
@@ -602,275 +643,519 @@ export function AgentSettingsView({
                     )}
                     {status === 'connected' && conn?.availableModels?.length ? (
                       <div className="text-emerald-400">
-                        {conn.availableModels.length} accessible model(s) verified
+                        {conn.availableModels.length} authorized model(s) ready
                       </div>
                     ) : null}
                     {conn?.lastValidatedAt && (
                       <div>
-                        Validated: {new Date(conn.lastValidatedAt).toLocaleTimeString()}
+                        Checked: {new Date(conn.lastValidatedAt).toLocaleTimeString()}
                       </div>
                     )}
-                    {conn?.error && <div className="text-red-400 line-clamp-2">{conn.error}</div>}
+                    {conn?.error && <div className="text-amber-300/90 line-clamp-2">{conn.error}</div>}
                   </div>
                 </div>
               );
             })}
           </div>
 
-          {/* Selected Provider Policy & Unsupported Consumer Auth Notice */}
+          {/* Subscription-First Connection Panel for Selected Provider */}
           {(() => {
-            const activeConn = providerConnections.find((c) => c.providerType === selectedProvider);
-            if (!activeConn) return null;
+            const activeCloudProvider =
+              selectedProvider === 'local' ? 'gemini' : (selectedProvider as 'gemini' | 'openai' | 'anthropic');
+            const activeConn = providerConnections.find((c) => c.providerType === activeCloudProvider);
+
+            const handleStartOAuth = async (authMethod: 'google_ai_oauth' | 'google_cloud_adc' | 'chatgpt_oauth' | 'anthropic_linked_billing') => {
+              setConnectingOAuth(true);
+              setFeedback(null);
+              try {
+                const res = await connectProviderOAuth({
+                  providerType: activeCloudProvider,
+                  authMethod,
+                  projectId:
+                    authMethod === 'google_cloud_adc'
+                      ? codeAssistProjectInput.trim() || undefined
+                      : undefined,
+                });
+                const cfg = await agentManager.getProviderConfig();
+                setProviderConfig(cfg);
+                onProviderConfigChanged?.(cfg);
+                if (res?.status === 'connected') {
+                  setFeedback({
+                    type: 'success',
+                    text: `Connected ${res.displayName} via ${res.subscription?.tierDisplayName || authMethod} (${res.availableModels.length} models).`,
+                  });
+                } else if (res) {
+                  setFeedback({
+                    type: 'error',
+                    text: res.error || res.subscription?.explanation || `Status: ${res.status}`,
+                  });
+                }
+              } catch (err: any) {
+                setFeedback({ type: 'error', text: err?.message || 'OAuth sign-in failed.' });
+              } finally {
+                setConnectingOAuth(false);
+              }
+            };
+
             return (
-              <div className="p-3 rounded-lg border border-border/70 bg-background/60 text-[11px] text-muted-foreground space-y-1.5">
-                <div>{activeConn.policyNote}</div>
-                {selectedProvider === 'openai' && (
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/50">
-                    <span>
-                      <strong className="text-foreground">Sign in with ChatGPT (Plan Sharing):</strong>{' '}
-                      {activeConn.chatgptPlanEligibility === 'available'
-                        ? 'Eligible'
-                        : 'Unavailable — pending official OpenAI participating-app OAuth registration.'}
+              <div className="space-y-3 bg-card/50 border border-border rounded-xl p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-foreground flex items-center space-x-1.5">
+                      <Globe className="w-3.5 h-3.5 text-primary" />
+                      <span>
+                        {activeCloudProvider === 'gemini'
+                          ? 'Google AI Subscription & Account Recognition'
+                          : activeCloudProvider === 'openai'
+                            ? 'OpenAI Sign in with ChatGPT (Subscription Plan Usage)'
+                            : 'Anthropic Claude Account & Console Linked Billing'}
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      {activeConn?.policyNote}
+                    </p>
+                  </div>
+
+                  {activeConn?.authMethod && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full border border-border bg-background text-foreground font-medium">
+                      Active route: {activeConn.authMethod}
                     </span>
+                  )}
+                </div>
+
+                {/* Primary Subscription OAuth Actions */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {activeCloudProvider === 'gemini' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={connectingOAuth || loading || !ipcAvailable}
+                        onClick={() => void handleStartOAuth('google_ai_oauth')}
+                        className="px-3.5 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 inline-flex items-center space-x-1.5 transition-colors"
+                      >
+                        {connectingOAuth ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Crown className="w-3.5 h-3.5" />
+                        )}
+                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google AI Account'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowGoogleMatrix(!showGoogleMatrix)}
+                        className="px-3 py-2 border border-border bg-background hover:bg-muted text-foreground text-xs font-medium rounded-md transition-colors"
+                      >
+                        {showGoogleMatrix ? 'Hide Plan Matrix' : 'View Google Plan Matrix'}
+                      </button>
+                    </>
+                  )}
+
+                  {activeCloudProvider === 'openai' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={connectingOAuth || loading || !ipcAvailable}
+                        onClick={() => void handleStartOAuth('chatgpt_oauth')}
+                        className="px-3.5 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 inline-flex items-center space-x-1.5 transition-colors"
+                      >
+                        {connectingOAuth ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Crown className="w-3.5 h-3.5" />
+                        )}
+                        <span>{connectingOAuth ? 'Waiting for ChatGPT Browser Sign-In...' : 'Connect ChatGPT Account'}</span>
+                      </button>
+                      <span className="text-[11px] text-muted-foreground">
+                        Status:{' '}
+                        <strong className="text-foreground">
+                          {activeConn?.chatgptPlanEligibility === 'connected'
+                            ? 'Connected via ChatGPT OAuth'
+                            : activeConn?.chatgptPlanEligibility === 'available'
+                              ? 'Participating-app OAuth configured'
+                              : 'Pending participating-app OAuth client registration'}
+                        </strong>
+                      </span>
+                    </>
+                  )}
+
+                  {activeCloudProvider === 'anthropic' && (
+                    <button
+                      type="button"
+                      disabled={connectingOAuth || loading || !ipcAvailable}
+                      onClick={() => void handleStartOAuth('anthropic_linked_billing')}
+                      className="px-3.5 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 inline-flex items-center space-x-1.5 transition-colors"
+                    >
+                      {connectingOAuth ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Shield className="w-3.5 h-3.5" />
+                      )}
+                      <span>Check Console Linked Billing Eligibility</span>
+                    </button>
+                  )}
+
+                  {connectingOAuth && (
+                    <button
+                      type="button"
+                      onClick={() => void cancelProviderOAuth()}
+                      className="px-3 py-2 border border-red-800/60 bg-red-950/30 hover:bg-red-950/60 text-red-300 text-xs font-medium rounded-md transition-colors"
+                    >
+                      Cancel Sign-In
+                    </button>
+                  )}
+                </div>
+
+                {/* Google Workspace / Code Assist Optional Project Row */}
+                {activeCloudProvider === 'gemini' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={codeAssistProjectInput}
+                      onChange={(e) => setCodeAssistProjectInput(e.target.value)}
+                      placeholder="Optional Google Cloud Project ID (Workspace / Code Assist)"
+                      className="flex-1 min-w-[220px] h-8 bg-background border border-border rounded-md px-2.5 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                    />
+                    <button
+                      type="button"
+                      disabled={connectingOAuth || !codeAssistProjectInput.trim() || !ipcAvailable}
+                      onClick={() => void handleStartOAuth('google_cloud_adc')}
+                      className="h-8 px-3 border border-border bg-background hover:bg-muted text-foreground text-[11px] font-medium rounded-md disabled:opacity-50 transition-colors"
+                    >
+                      Verify Code Assist Project
+                    </button>
                   </div>
                 )}
+
+                {/* Subscription Recognition / Quota Details Box */}
+                {activeConn?.subscription && (
+                  <div
+                    className={cn(
+                      'p-3 rounded-lg border text-xs space-y-1.5',
+                      activeConn.status === 'usage_limit_reached'
+                        ? 'border-amber-800/70 bg-amber-950/30 text-amber-100'
+                        : activeConn.subscription.thirdPartyExecutionPermitted
+                          ? 'border-emerald-800/60 bg-emerald-950/20 text-emerald-100'
+                          : 'border-border bg-background/70 text-foreground'
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center space-x-2">
+                        <span className="font-semibold">{activeConn.subscription.tierDisplayName}</span>
+                        {activeConn.subscription.originLabel && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-zinc-700">
+                            {activeConn.subscription.originLabel}
+                          </span>
+                        )}
+                        {activeConn.subscription.expiresAt && (
+                          <span className="text-[10px] text-muted-foreground">
+                            Expires: {activeConn.subscription.expiresAt}
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={cn(
+                          'text-[10px] px-2 py-0.5 rounded border font-medium',
+                          activeConn.subscription.thirdPartyExecutionPermitted
+                            ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-300'
+                            : 'border-amber-700/60 bg-amber-950/60 text-amber-300'
+                        )}
+                      >
+                        {activeConn.subscription.thirdPartyExecutionPermitted
+                          ? 'Authorized for Direct IDE Execution'
+                          : 'Direct Third-Party Execution Restricted'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] opacity-90">{activeConn.subscription.explanation}</p>
+                    {activeConn.recoveryHint && !activeConn.subscription.thirdPartyExecutionPermitted && (
+                      <p className="text-[11px] text-primary">{activeConn.recoveryHint}</p>
+                    )}
+                    {activeConn.status === 'usage_limit_reached' && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setSection('models')}
+                          className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-[11px] font-medium border border-zinc-700"
+                        >
+                          Use Local Offline Model
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowDeveloperApiKey(true)}
+                          className="px-2.5 py-1 rounded bg-primary/20 hover:bg-primary/30 text-primary text-[11px] font-medium border border-primary/40"
+                        >
+                          Switch Explicitly to Developer API Key
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Google Entitlement Matrix Reference */}
+                {activeCloudProvider === 'gemini' && showGoogleMatrix && activeConn?.googleSubscriptionMatrix && (
+                  <div className="rounded-lg border border-border bg-background/70 overflow-hidden">
+                    <div className="px-3 py-2 border-b border-border text-[11px] font-semibold text-foreground">
+                      Google AI Subscription Entitlement Matrix (Verified Official Rules)
+                    </div>
+                    <div className="divide-y divide-border/60 text-[11px]">
+                      {activeConn.googleSubscriptionMatrix.map((row) => (
+                        <div key={row.id} className="px-3 py-2 flex items-start justify-between gap-3">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-medium text-foreground">{row.label}</div>
+                            <div className="text-muted-foreground">{row.supportedRoute}</div>
+                          </div>
+                          <span
+                            className={cn(
+                              'px-1.5 py-0.5 rounded border text-[10px] shrink-0 font-medium',
+                              row.thirdPartyPermitted
+                                ? 'border-emerald-800/60 bg-emerald-950/50 text-emerald-300'
+                                : 'border-zinc-700 bg-zinc-900 text-zinc-300'
+                            )}
+                          >
+                            {row.thirdPartyPermitted ? 'Direct IDE API' : 'No Direct IDE Grant'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Secondary Alternative: Developer API Key Disclosure */}
+                <div className="pt-2 border-t border-border/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowDeveloperApiKey(!showDeveloperApiKey)}
+                    className="w-full flex items-center justify-between text-xs font-medium text-foreground py-1 hover:text-primary transition-colors"
+                  >
+                    <span className="flex items-center space-x-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-muted-foreground" />
+                      <span>
+                        Alternative: Developer API Key & Custom Endpoint ({activeProviderMeta?.name || activeCloudProvider})
+                      </span>
+                    </span>
+                    <span className="flex items-center space-x-1 text-[10px] text-muted-foreground">
+                      {activeProviderMeta?.isConfigured && (
+                        <span className="text-emerald-400 font-medium mr-1">API Key Stored</span>
+                      )}
+                      {showDeveloperApiKey ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </span>
+                  </button>
+
+                  {(showDeveloperApiKey || activeProviderMeta?.isConfigured || activeConn?.authMethod === 'api_key') && (
+                    <div className="space-y-4 pt-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-foreground">Default Model</label>
+                        <select
+                          value={selectedModel}
+                          onChange={(e) => setSelectedModel(e.target.value)}
+                          className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                        >
+                          {(
+                            (activeConn?.status === 'connected' && activeConn.availableModels.length > 0
+                              ? activeConn.availableModels
+                              : activeProviderMeta?.supportedModels) || [selectedModel]
+                          ).map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-medium text-foreground">
+                            Developer API Key ({activeProviderMeta?.name || activeCloudProvider})
+                          </label>
+                          {activeProviderMeta?.isConfigured && (
+                            <span className="text-[10px] text-emerald-400 font-medium">
+                              Stored in OS Vault (leave blank to keep existing)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center space-x-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showApiKey ? 'text' : 'password'}
+                              value={apiKeyInput}
+                              onChange={(e) => setApiKeyInput(e.target.value)}
+                              placeholder={
+                                activeProviderMeta?.isConfigured
+                                  ? '•••••••••••••••• (configured — enter new key to replace)'
+                                  : 'Paste developer API key...'
+                              }
+                              className="w-full h-9 bg-background border border-border rounded-md px-3 pr-9 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowApiKey(!showApiKey)}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1"
+                              title={showApiKey ? 'Hide key' : 'Show key'}
+                            >
+                              {showApiKey ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                          {activeProviderMeta?.isConfigured && (
+                            <button
+                              type="button"
+                              disabled={savingProvider}
+                              onClick={() => void handleClearProviderKey()}
+                              title="Remove stored API key"
+                              className="h-9 px-2.5 rounded-md border border-border bg-background hover:bg-red-950/40 hover:border-red-800/60 text-muted-foreground hover:text-red-300 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-foreground">
+                          Custom Base URL{' '}
+                          <span className="text-muted-foreground font-normal">(optional)</span>
+                        </label>
+                        <input
+                          type="url"
+                          value={baseUrlInput}
+                          onChange={(e) => setBaseUrlInput(e.target.value)}
+                          placeholder="Leave blank for official provider endpoint"
+                          className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                        />
+                      </div>
+
+                      {testResult && (
+                        <div
+                          className={cn(
+                            'p-2.5 rounded-lg border text-xs flex items-start space-x-2',
+                            testResult.success
+                              ? 'border-emerald-800/70 bg-emerald-950/40 text-emerald-200'
+                              : 'border-red-800/70 bg-red-950/40 text-red-200'
+                          )}
+                        >
+                          {testResult.success ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          )}
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-semibold">
+                              {testResult.success
+                                ? `Connection Verified (${testResult.latencyMs}ms)`
+                                : 'Connection Test Failed'}
+                            </div>
+                            <div className="text-[11px] opacity-90 break-words">
+                              {testResult.message || testResult.error}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={connectingProvider || savingProvider || loading || !ipcAvailable}
+                          onClick={async () => {
+                            if ((selectedProvider as string) === 'local') return;
+                            setConnectingProvider(true);
+                            setFeedback(null);
+                            try {
+                              const res = await connectProvider({
+                                providerType: activeCloudProvider,
+                                authMethod: 'api_key',
+                                apiKey: apiKeyInput.trim() || undefined,
+                                baseURL: baseUrlInput.trim() || undefined,
+                                model: selectedModel,
+                              });
+                              if (res?.status === 'connected') {
+                                setApiKeyInput('');
+                                const cfg = await agentManager.getProviderConfig();
+                                setProviderConfig(cfg);
+                                onProviderConfigChanged?.(cfg);
+                                setFeedback({
+                                  type: 'success',
+                                  text: `Connected ${res.displayName} via Developer API Key (${res.availableModels.length} accessible models verified).`,
+                                });
+                              } else if (res) {
+                                setFeedback({
+                                  type: 'error',
+                                  text: res.error || `Connection status: ${res.status}`,
+                                });
+                              }
+                            } catch (err: any) {
+                              setFeedback({
+                                type: 'error',
+                                text: err?.message || 'Connection failed',
+                              });
+                            } finally {
+                              setConnectingProvider(false);
+                            }
+                          }}
+                          className="px-4 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 transition-colors"
+                        >
+                          {connectingProvider ? 'Validating...' : 'Connect & Validate API Key'}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={testingProvider || loading || !ipcAvailable}
+                          onClick={() => void handleTestProvider()}
+                          className="px-3.5 py-2 bg-muted hover:bg-muted/80 text-foreground text-xs font-medium rounded-md inline-flex items-center space-x-1.5 disabled:opacity-50 transition-colors"
+                        >
+                          {testingProvider ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <PlugZap className="w-3.5 h-3.5 text-primary" />
+                          )}
+                          <span>{testingProvider ? 'Testing...' : 'Test Model Ping'}</span>
+                        </button>
+
+                        {(activeProviderMeta?.isConfigured ||
+                          activeConn?.status === 'connected' ||
+                          activeConn?.status === 'unsupported_subscription_auth' ||
+                          activeConn?.status === 'usage_limit_reached') && (
+                          <button
+                            type="button"
+                            disabled={connectingProvider || connectingOAuth || loading || !ipcAvailable}
+                            onClick={async () => {
+                              await disconnectProvider(activeCloudProvider);
+                              const cfg = await agentManager.getProviderConfig();
+                              setProviderConfig(cfg);
+                              onProviderConfigChanged?.(cfg);
+                              setFeedback({
+                                type: 'success',
+                                text: `Disconnected ${activeCloudProvider}. Credentials cleared.`,
+                              });
+                            }}
+                            className="px-3.5 py-2 border border-red-800/60 bg-red-950/30 hover:bg-red-950/60 text-red-300 text-xs font-medium rounded-md transition-colors"
+                          >
+                            Disconnect
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })()}
 
-          {/* Legacy provider tab selector kept in sync */}
+          {/* Legacy provider tab selector kept hidden */}
           <div className="hidden">
             {(['gemini', 'anthropic', 'openai'] as AgentProtocol.SupportedProviderType[]).map(
-              (type) => {
-                const meta = providerConfig?.providers.find((p) => p.type === type);
-                const label =
-                  meta?.name ||
-                  (type === 'gemini'
-                    ? 'Google Gemini'
-                    : type === 'anthropic'
-                      ? 'Anthropic Claude'
-                      : 'OpenAI');
-                const isSelected = selectedProvider === type;
-                const isActive = providerConfig?.activeProvider === type;
-                return (
-                  <button
-                    key={type}
-                    type="button"
-                    onClick={() => handleSelectProvider(type)}
-                    className={cn(
-                      'p-2.5 rounded-xl border text-left transition-colors min-w-0',
-                      compact ? 'flex items-center justify-between gap-2' : 'space-y-1',
-                      isSelected
-                        ? 'bg-primary/10 border-primary text-foreground'
-                        : 'bg-card/50 border-border text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    <div className="flex items-center space-x-1.5 min-w-0">
-                      <span className="font-semibold text-xs truncate">{label}</span>
-                      {isActive && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-primary/20 text-primary font-semibold shrink-0">
-                          Active
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[10px] shrink-0">
-                      {meta?.isConfigured ? (
-                        <span className="text-emerald-400">● Configured</span>
-                      ) : (
-                        <span className="text-zinc-500">○ Key needed</span>
-                      )}
-                    </div>
-                  </button>
-                );
-              }
+              (type) => (
+                <button key={type} type="button" onClick={() => handleSelectProvider(type)}>
+                  {type}
+                </button>
+              )
             )}
-          </div>
-
-          <div className="space-y-4 bg-card/50 border border-border rounded-xl p-4">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">Default Model</label>
-              <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              >
-                {(
-                  activeProviderMeta?.supportedModels || [selectedModel]
-                ).map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-foreground">
-                  API Key ({activeProviderMeta?.name || selectedProvider})
-                </label>
-                {activeProviderMeta?.isConfigured && (
-                  <span className="text-[10px] text-emerald-400 font-medium">
-                    Stored in OS Vault (leave blank to keep existing)
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center space-x-2">
-                <div className="relative flex-1">
-                  <input
-                    type={showApiKey ? 'text' : 'password'}
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder={
-                      activeProviderMeta?.isConfigured
-                        ? '•••••••••••••••• (configured — enter new key to replace)'
-                        : 'Paste API key...'
-                    }
-                    className="w-full h-9 bg-background border border-border rounded-md px-3 pr-9 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKey(!showApiKey)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1"
-                    title={showApiKey ? 'Hide key' : 'Show key'}
-                  >
-                    {showApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                {activeProviderMeta?.isConfigured && (
-                  <button
-                    type="button"
-                    disabled={savingProvider}
-                    onClick={() => void handleClearProviderKey()}
-                    title="Remove stored API key"
-                    className="h-9 px-2.5 rounded-md border border-border bg-background hover:bg-red-950/40 hover:border-red-800/60 text-muted-foreground hover:text-red-300 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Custom Base URL <span className="text-muted-foreground font-normal">(optional)</span>
-              </label>
-              <input
-                type="url"
-                value={baseUrlInput}
-                onChange={(e) => setBaseUrlInput(e.target.value)}
-                placeholder="Leave blank for official provider endpoint"
-                className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              />
-            </div>
-
-            {testResult && (
-              <div
-                className={cn(
-                  'p-2.5 rounded-lg border text-xs flex items-start space-x-2',
-                  testResult.success
-                    ? 'border-emerald-800/70 bg-emerald-950/40 text-emerald-200'
-                    : 'border-red-800/70 bg-red-950/40 text-red-200'
-                )}
-              >
-                {testResult.success ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                )}
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-semibold">
-                    {testResult.success
-                      ? `Connection Verified (${testResult.latencyMs}ms)`
-                      : 'Connection Test Failed'}
-                  </div>
-                  <div className="text-[11px] opacity-90 break-words">
-                    {testResult.message || testResult.error}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={connectingProvider || savingProvider || loading || !ipcAvailable}
-                onClick={async () => {
-                  if (selectedProvider === 'local') return;
-                  setConnectingProvider(true);
-                  setFeedback(null);
-                  try {
-                    const res = await connectProvider({
-                      providerType: selectedProvider,
-                      authMethod: 'api_key',
-                      apiKey: apiKeyInput.trim() || undefined,
-                      baseURL: baseUrlInput.trim() || undefined,
-                      model: selectedModel,
-                    });
-                    if (res?.status === 'connected') {
-                      setApiKeyInput('');
-                      const cfg = await agentManager.getProviderConfig();
-                      setProviderConfig(cfg);
-                      onProviderConfigChanged?.(cfg);
-                      setFeedback({
-                        type: 'success',
-                        text: `Connected ${res.displayName} (${res.availableModels.length} accessible models discovered).`,
-                      });
-                    } else if (res) {
-                      setFeedback({
-                        type: 'error',
-                        text: res.error || `Connection status: ${res.status}`,
-                      });
-                    }
-                  } catch (err: any) {
-                    setFeedback({ type: 'error', text: err?.message || 'Connection failed' });
-                  } finally {
-                    setConnectingProvider(false);
-                  }
-                }}
-                className="px-4 py-2 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary/90 disabled:opacity-50 transition-colors"
-              >
-                {connectingProvider ? 'Validating...' : 'Connect & Validate'}
-              </button>
-
-              <button
-                type="button"
-                disabled={testingProvider || loading || !ipcAvailable}
-                onClick={() => void handleTestProvider()}
-                className="px-3.5 py-2 bg-muted hover:bg-muted/80 text-foreground text-xs font-medium rounded-md inline-flex items-center space-x-1.5 disabled:opacity-50 transition-colors"
-              >
-                {testingProvider ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <PlugZap className="w-3.5 h-3.5 text-primary" />
-                )}
-                <span>{testingProvider ? 'Testing...' : 'Test Model Ping'}</span>
-              </button>
-
-              {(selectedProvider as string) !== 'local' &&
-                (activeProviderMeta?.isConfigured ||
-                  providerConnections.find((c) => c.providerType === selectedProvider)?.status ===
-                    'connected') && (
-                  <button
-                    type="button"
-                    disabled={connectingProvider || loading || !ipcAvailable}
-                    onClick={async () => {
-                      if ((selectedProvider as string) === 'local') return;
-                      await disconnectProvider(selectedProvider as 'gemini' | 'openai' | 'anthropic');
-                      const cfg = await agentManager.getProviderConfig();
-                      setProviderConfig(cfg);
-                      onProviderConfigChanged?.(cfg);
-                      setFeedback({
-                        type: 'success',
-                        text: `Disconnected ${selectedProvider}. Credentials removed.`,
-                      });
-                    }}
-                    className="px-3.5 py-2 border border-red-800/60 bg-red-950/30 hover:bg-red-950/60 text-red-300 text-xs font-medium rounded-md transition-colors"
-                  >
-                    Disconnect
-                  </button>
-                )}
-            </div>
           </div>
         </div>
       )}

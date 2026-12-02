@@ -514,6 +514,24 @@ contextBridge.exposeInMainWorld('agApi', {
       const response = await ipcRenderer.invoke(Channels.Agent.ConnectProviderRequest, envelope);
       return unwrapIpcResponse<any>(response);
     },
+    connectProviderOAuth: async (payload: any) => {
+      const envelope: RequestEnvelope<any> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.ConnectProviderOAuthRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    cancelProviderOAuth: async () => {
+      const envelope: RequestEnvelope<void> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: undefined,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.CancelProviderOAuthRequest, envelope);
+      return unwrapIpcResponse<{ cancelled: boolean }>(response);
+    },
     disconnectProvider: async (providerType: string) => {
       const envelope: RequestEnvelope<{ providerType: string }> = {
         version: ProtocolVersion.V1,

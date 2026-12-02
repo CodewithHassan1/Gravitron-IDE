@@ -4,6 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { SecureCredentialStore } from '../SecureCredentialStore';
+import { ProviderAccountOAuthService } from '../ProviderAccountOAuthService';
+import {
+  GOOGLE_AI_ENTITLEMENT_MATRIX,
+  resolveGoogleSubscriptionEntitlement,
+} from '../ProviderSubscriptionMatrix';
 
 describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
   let server: http.Server;
@@ -156,5 +161,297 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
 
     store.setActiveUserId('user-beta');
     expect(store.getApiKey('openai')).toBeUndefined();
+  });
+
+  it('recognizes Jio partner Google AI Pro parity, expiry, and Workspace Code Assist matrix cleanly', () => {
+    expect(GOOGLE_AI_ENTITLEMENT_MATRIX.length).toBeGreaterThanOrEqual(6);
+
+    const activeJio = resolveGoogleSubscriptionEntitlement({
+      rawPlan: 'jio_google_ai_pro',
+      origin: 'partner_jio',
+      active: true,
+      expiresAt: '2099-01-01T00:00:00Z',
+    });
+    expect(activeJio.tierId).toBe('google_ai_pro');
+    expect(activeJio.tierDisplayName).toBe('Google AI Pro');
+    expect(activeJio.origin).toBe('partner_jio');
+    expect(activeJio.originLabel).toBe('Jio Partner Bundle');
+    expect(activeJio.active).toBe(true);
+    expect(activeJio.thirdPartyExecutionPermitted).toBe(false);
+    expect(activeJio.executionRoute).toBe('consumer_subscription');
+
+    const expiredJio = resolveGoogleSubscriptionEntitlement({
+      rawPlan: 'google_ai_pro',
+      origin: 'partner_jio',
+      expiresAt: '2020-01-01T00:00:00Z',
+    });
+    expect(expiredJio.tierDisplayName).toBe('Google AI Pro');
+    expect(expiredJio.active).toBe(false);
+
+    const workspaceCodeAssist = resolveGoogleSubscriptionEntitlement({
+      rawPlan: 'gemini_code_assist',
+      origin: 'workspace_org',
+      active: true,
+      hasProjectLicense: true,
+    });
+    expect(workspaceCodeAssist.thirdPartyExecutionPermitted).toBe(true);
+    expect(workspaceCodeAssist.executionRoute).toBe('official_third_party_subscription');
+  });
+
+  it('executes full PKCE loopback Sign in with ChatGPT OAuth, refreshes tokens, and blocks silent API fallback on 429', async () => {
+    const crypto = await import('crypto');
+    let lastCodeChallenge = '';
+    let refreshCount = 0;
+
+    let oidcBaseUrl = '';
+    const oidcServer = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', oidcBaseUrl);
+      if (reqUrl.pathname === '/.well-known/openid-configuration') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            authorization_endpoint: `${oidcBaseUrl}/oauth/authorize`,
+            token_endpoint: `${oidcBaseUrl}/oauth/token`,
+            userinfo_endpoint: `${oidcBaseUrl}/oauth/userinfo`,
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/oauth/token') {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(c as Buffer);
+          const bodyParams = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          const grantType = bodyParams.get('grant_type');
+          const clientId = bodyParams.get('client_id');
+          const resource = bodyParams.get('resource');
+
+          if (grantType === 'authorization_code') {
+            const verifier = bodyParams.get('code_verifier') || '';
+            const computed = crypto.createHash('sha256').update(verifier).digest('base64url');
+            expect(computed).toBe(lastCodeChallenge);
+            const code = bodyParams.get('code') || '';
+
+            if (clientId === 'google-test-client') {
+              const fakeIdClaims = Buffer.from(
+                JSON.stringify({ email: 'jio.user@gmail.com' })
+              ).toString('base64url');
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  access_token: `google-oauth-${code}`,
+                  refresh_token: 'google-refresh-1',
+                  expires_in: 3600,
+                  id_token: `hdr.${fakeIdClaims}.sig`,
+                })
+              );
+              return;
+            }
+
+            expect(resource).toBe('https://api.openai.com/v1');
+            const planFromCode = code === 'free-code' ? 'free' : 'plus';
+            const fakeIdClaims = Buffer.from(
+              JSON.stringify({
+                email: 'subscriber@example.com',
+                'https://api.openai.com/auth': { chatgpt_plan_type: planFromCode },
+              })
+            ).toString('base64url');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'valid-openai',
+                refresh_token: 'chatgpt-refresh-1',
+                expires_in: 3600,
+                id_token: `hdr.${fakeIdClaims}.sig`,
+              })
+            );
+            return;
+          }
+
+          if (grantType === 'refresh_token') {
+            expect(resource).toBe('https://api.openai.com/v1');
+            refreshCount += 1;
+            expect(bodyParams.get('refresh_token')).toBe('chatgpt-refresh-1');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                access_token: 'valid-openai-refreshed',
+                refresh_token: 'chatgpt-refresh-2',
+                expires_in: 3600,
+              })
+            );
+            return;
+          }
+        } catch (err: any) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err?.message || 'mock error' }));
+          return;
+        }
+      }
+
+      if (reqUrl.pathname === '/oauth/userinfo') {
+        const auth = req.headers.authorization || '';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (auth.includes('google-jio')) {
+          res.end(
+            JSON.stringify({
+              email: 'jio.user@gmail.com',
+              plan_type: 'google_ai_pro',
+              subscription_origin: 'partner_jio',
+            })
+          );
+          return;
+        }
+        if (auth.includes('google-ca')) {
+          res.end(
+            JSON.stringify({
+              email: 'dev@workspace.example.com',
+              hd: 'workspace.example.com',
+              plan_type: 'gemini_code_assist',
+              subscription_origin: 'workspace_org',
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ email: 'subscriber@example.com' }));
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1internal:loadCodeAssist') {
+        const auth = req.headers.authorization || '';
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (parsed.cloudaicompanionProject === 'licensed-org-proj' && auth.startsWith('Bearer ')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ currentTier: { id: 'standard-tier' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ currentTier: { id: 'free-tier' } }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => oidcServer.listen(0, '127.0.0.1', resolve));
+    const oidcAddr = oidcServer.address() as any;
+    oidcBaseUrl = `http://127.0.0.1:${oidcAddr.port}`;
+
+    try {
+      const oauthDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-oauth-'));
+      const storePath = path.join(oauthDir, 'creds.json');
+      const store = new SecureCredentialStore(storePath);
+
+      // Seed an API key first to verify ChatGPT OAuth quota exhaustion NEVER falls back to API billing
+      await store.connectProvider({
+        providerType: 'openai',
+        authMethod: 'api_key',
+        apiKey: 'valid-openai',
+        baseURL: baseUrl,
+      });
+
+      const oauthService = new ProviderAccountOAuthService(store);
+      const chatgptPlusConn = await oauthService.connectOpenAIChatGPT({
+        providerType: 'openai',
+        clientId: 'oaiapp_test_client',
+        discoveryUrl: `${oidcBaseUrl}/.well-known/openid-configuration`,
+        apiBaseUrl: baseUrl,
+        openExternal: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          expect(authUrl.searchParams.get('scope')).toContain('chatgpt.tokens.use.direct');
+          expect(authUrl.searchParams.get('resource')).toBe('https://api.openai.com/v1');
+          lastCodeChallenge = authUrl.searchParams.get('code_challenge') || '';
+          const redirectUri = authUrl.searchParams.get('redirect_uri')!;
+          const state = authUrl.searchParams.get('state')!;
+          await fetch(`${redirectUri}?code=plus-code&state=${encodeURIComponent(state)}`);
+        },
+      });
+
+      expect(chatgptPlusConn.status).toBe('connected');
+      expect(chatgptPlusConn.authMethod).toBe('chatgpt_oauth');
+      expect(chatgptPlusConn.accessLayer).toBe('official_third_party_subscription');
+      expect(chatgptPlusConn.subscription?.tierDisplayName).toBe('ChatGPT Plus');
+      expect(chatgptPlusConn.availableModels).toEqual(['gpt-4o', 'o3-mini']);
+
+      // Reload from disk and verify encrypted OAuth token persists and executes as subscription
+      const reloadedStore = new SecureCredentialStore(storePath);
+      const execCred = reloadedStore.getExecutionCredential('openai');
+      expect(execCred.kind).toBe('oauth_bearer');
+      if (execCred.kind === 'oauth_bearer') {
+        expect(execCred.token).toBe('valid-openai');
+        expect(execCred.accessLayer).toBe('official_third_party_subscription');
+      }
+
+      // Refresh token works cleanly
+      const reloadedOAuthService = new ProviderAccountOAuthService(reloadedStore);
+      const refreshed = await reloadedOAuthService.refreshOpenAIChatGPTToken('chatgpt-refresh-1', {
+        clientId: 'oaiapp_test_client',
+        discoveryUrl: `${oidcBaseUrl}/.well-known/openid-configuration`,
+      });
+      expect(refreshCount).toBe(1);
+      expect(refreshed.accessToken).toBe('valid-openai-refreshed');
+
+      // Simulate weekly cap hit (429): must block execution WITHOUT silently returning stored API key!
+      reloadedStore.markProviderRuntimeStatus('openai', 'usage_limit_reached', 'Weekly cap hit');
+      const blocked = reloadedStore.getExecutionCredential('openai');
+      expect(blocked.kind).toBe('blocked');
+      if (blocked.kind === 'blocked') {
+        expect(blocked.status).toBe('usage_limit_reached');
+      }
+
+      // Google AI consumer Jio Pro via OAuth recognizes Google AI Pro + Jio origin from userinfo, and blocks direct execution
+      const jioConn = await oauthService.connectGoogleAI({
+        providerType: 'gemini',
+        clientId: 'google-test-client',
+        discoveryUrl: `${oidcBaseUrl}/.well-known/openid-configuration`,
+        openExternal: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          lastCodeChallenge = authUrl.searchParams.get('code_challenge') || '';
+          const redirectUri = authUrl.searchParams.get('redirect_uri')!;
+          const state = authUrl.searchParams.get('state')!;
+          await fetch(`${redirectUri}?code=google-jio&state=${encodeURIComponent(state)}`);
+        },
+      });
+      expect(jioConn.status).toBe('unsupported_subscription_auth');
+      expect(jioConn.accountIdentity).toBe('jio.user@gmail.com');
+      expect(jioConn.subscription?.tierDisplayName).toBe('Google AI Pro');
+      expect(jioConn.subscription?.origin).toBe('partner_jio');
+      expect(jioConn.availableModels).toEqual([]);
+      expect(store.getExecutionCredential('gemini').kind).toBe('blocked');
+
+      // Google Workspace / Code Assist licensed project verifies loadCodeAssist -> connected
+      const codeAssistConn = await oauthService.connectGoogleAI({
+        providerType: 'gemini',
+        authMethod: 'google_cloud_adc',
+        projectId: 'licensed-org-proj',
+        clientId: 'google-test-client',
+        discoveryUrl: `${oidcBaseUrl}/.well-known/openid-configuration`,
+        apiBaseUrl: oidcBaseUrl,
+        openExternal: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          lastCodeChallenge = authUrl.searchParams.get('code_challenge') || '';
+          const redirectUri = authUrl.searchParams.get('redirect_uri')!;
+          const state = authUrl.searchParams.get('state')!;
+          await fetch(`${redirectUri}?code=google-ca&state=${encodeURIComponent(state)}`);
+        },
+      });
+      expect(codeAssistConn.status).toBe('connected');
+      expect(codeAssistConn.authMethod).toBe('google_cloud_adc');
+      expect(codeAssistConn.accessLayer).toBe('official_third_party_subscription');
+      expect(store.getExecutionCredential('gemini').kind).toBe('oauth_bearer');
+
+      // Anthropic Linked Billing excludes consumer Pro/Max/Ultra cleanly
+      const antConn = await oauthService.connectAnthropic({ providerType: 'anthropic' });
+      expect(antConn.status).toBe('unsupported_subscription_auth');
+      expect(antConn.subscription?.thirdPartyExecutionPermitted).toBe(false);
+
+      fs.rmSync(oauthDir, { recursive: true, force: true });
+    } finally {
+      oidcServer.close();
+    }
   });
 });

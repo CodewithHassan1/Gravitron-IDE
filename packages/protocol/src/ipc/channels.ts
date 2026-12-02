@@ -100,6 +100,8 @@ export const Channels = {
     GetProviderConnectionsRequest: 'agent/getProviderConnectionsRequest',
     ConnectProviderRequest: 'agent/connectProviderRequest',
     DisconnectProviderRequest: 'agent/disconnectProviderRequest',
+    ConnectProviderOAuthRequest: 'agent/connectProviderOAuthRequest',
+    CancelProviderOAuthRequest: 'agent/cancelProviderOAuthRequest',
     SetActiveUserRequest: 'agent/setActiveUserRequest',
     StartOrchestrationRequest: 'agent/startOrchestrationRequest',
     ResumeOrchestrationRequest: 'agent/resumeOrchestrationRequest',

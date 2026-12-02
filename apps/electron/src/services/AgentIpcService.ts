@@ -31,6 +31,10 @@ import { IWorkspaceExecutionService } from './execution/IWorkspaceExecutionServi
 import { AgentCapabilityBridgeImpl } from './AgentCapabilityBridgeImpl';
 import { IntelligenceManager } from './IntelligenceManager';
 import { SecureCredentialStore } from './security/SecureCredentialStore';
+import {
+  ProviderAccountOAuthService,
+  type ProviderOAuthConnectOptions,
+} from './security/ProviderAccountOAuthService';
 import { AgentTimeoutSettingsStore } from './security/AgentTimeoutSettingsStore';
 import { ConfigService } from './ConfigService';
 import { ModelManagerService } from './models/ModelManagerService';
@@ -63,6 +67,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   private runtime: AgentRuntime;
   private windowService: WindowService;
   private credentialStore: SecureCredentialStore;
+  private providerOAuthService: ProviderAccountOAuthService;
   private timeoutSettingsStore: AgentTimeoutSettingsStore;
   private configService?: ConfigService;
   private modelManagerService?: ModelManagerService;
@@ -96,6 +101,11 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     this.runtime = new AgentRuntime({ capabilityBridge: this.capabilityBridge });
     this.windowService = windowService;
     this.credentialStore = credentialStore || new SecureCredentialStore();
+    this.providerOAuthService = new ProviderAccountOAuthService(
+      this.credentialStore,
+      this.windowService,
+      this.configService
+    );
   }
 
   public async initialize(): Promise<void> {
@@ -103,10 +113,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   }
   public async start(): Promise<void> {}
   public async stop(): Promise<void> {
+    this.providerOAuthService.cancelActiveFlow('Application shutting down.');
     this.runtime.cancelAll?.();
     await this.capabilityBridge.dispose();
   }
   public async dispose(): Promise<void> {
+    this.providerOAuthService.cancelActiveFlow('Service disposed.');
     this.runtime.cancelAll?.();
     await this.capabilityBridge.dispose();
   }
@@ -293,6 +305,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             resolvedConfig,
             sessionOptions,
             delegation,
+            credentialSource,
           } = await this.prepareExecutionContext(payload);
 
           const createdAgentId = this.runtime.startAgent(
@@ -302,7 +315,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             resolvedProviderType,
             resolvedConfig,
             (agentEvent) => {
-              this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+              this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
             },
             delegation,
             agentId,
@@ -525,6 +538,30 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
         },
       },
       {
+        channel: Channels.Agent.ConnectProviderOAuthRequest,
+        handler: async (payload: ProviderOAuthConnectOptions, ctx: IpcContext) => {
+          const connection = await this.providerOAuthService.connectProviderWithOAuth(payload);
+          const response: ResponseEnvelope<ProviderConnectionInfo> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connection,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.CancelProviderOAuthRequest,
+        handler: async (_payload: void, ctx: IpcContext) => {
+          const result = this.providerOAuthService.cancelActiveFlow();
+          const response: ResponseEnvelope<{ cancelled: boolean }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: result,
+          };
+          return response;
+        },
+      },
+      {
         channel: Channels.Agent.DisconnectProviderRequest,
         handler: async (payload: DisconnectProviderRequestPayload, ctx: IpcContext) => {
           const connections = this.credentialStore.disconnectProvider(payload.providerType);
@@ -560,6 +597,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             resolvedConfig,
             sessionOptions,
             delegation,
+            credentialSource,
           } = await this.prepareExecutionContext(payload);
 
           const agentId = payload.agentId || randomUUID();
@@ -586,7 +624,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
               onSessionCreated: (s) => this.runtime.registerSession(s),
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
-                this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+                this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
               },
             },
           });
@@ -639,6 +677,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             resolvedConfig,
             sessionOptions,
             delegation,
+            credentialSource,
           } = await this.prepareExecutionContext({
             ...payload,
             workspaceId: payload.workspaceId || existing.workspaceId,
@@ -668,7 +707,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
               onSessionCreated: (s) => this.runtime.registerSession(s),
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
-                this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+                this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
               },
             },
           });
@@ -744,23 +783,61 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     return path.join(app.getPath('userData'), 'agent-checkpoints');
   }
 
+  private emitAgentEvent(
+    providerType: AgentProtocol.SupportedProviderType,
+    credentialSource: 'subscription' | 'byok' | 'local',
+    agentEvent: AgentProtocol.AgentEventEnvelope
+  ): void {
+    if (credentialSource === 'subscription' && providerType !== 'local') {
+      const payload = agentEvent.payload as any;
+      const errText =
+        payload?.type === AgentProtocol.AgentEventType.StateChanged &&
+        payload?.state === AgentProtocol.AgentState.Failed
+          ? String(payload?.reason || '')
+          : payload?.type === AgentProtocol.AgentEventType.StreamEvent && payload?.event?.type === 'error'
+            ? String(payload?.event?.error?.message || payload?.event?.message || '')
+            : '';
+
+      if (errText) {
+        if (/429|rate[_ ]?limit|usage_limit|insufficient_quota|quota|402/i.test(errText)) {
+          this.credentialStore.markProviderRuntimeStatus(
+            providerType,
+            'usage_limit_reached',
+            `${providerType} subscription usage limit reached: ${errText.slice(0, 180)}. Gravitron did NOT automatically fall back to paid API billing.`,
+            'Wait for quota reset, switch to another connected provider or Local Qwen3-4B, or explicitly connect a Developer API key in Settings.'
+          );
+        } else if (/401|unauthorized|invalid_token|token expired/i.test(errText)) {
+          this.credentialStore.markProviderRuntimeStatus(
+            providerType,
+            'auth_expired',
+            `${providerType} subscription authorization expired: ${errText.slice(0, 180)}`,
+            `Reconnect your ${providerType} subscription account in Settings -> AI & Agents.`
+          );
+        }
+      }
+    }
+    this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+  }
+
   private async prepareExecutionContext(payload: StartRequestPayload): Promise<{
     resolvedProviderType: AgentProtocol.SupportedProviderType;
     resolvedConfig: any;
     sessionOptions: any;
     delegation: DelegationContext;
+    credentialSource: 'subscription' | 'byok' | 'local';
   }> {
     const { workspaceId, prompt, providerType, providerConfig, accessToken, orgId } = payload;
 
     if (!workspaceId || !prompt) {
       throw new Error('workspaceId and prompt are required to start an agent');
     }
-    if (providerType !== 'local' && (!accessToken || typeof accessToken !== 'string')) {
-      throw new Error('A renderer access token is required to authorize agent execution');
-    }
 
     const resolvedProviderType: AgentProtocol.SupportedProviderType =
       providerType || this.credentialStore.getActiveProvider();
+
+    if (resolvedProviderType !== 'local' && (!accessToken || typeof accessToken !== 'string')) {
+      throw new Error('A renderer access token is required to authorize agent execution');
+    }
 
     const resolvedConfig = { ...(providerConfig || {}) };
     let credentialSource: 'subscription' | 'byok' | 'local' = 'byok';
@@ -791,14 +868,31 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       modelToUse = targetLocalModelId;
     } else {
       if (!resolvedConfig.apiKey) {
-        const storedApiKey = this.credentialStore.getApiKey(resolvedProviderType);
-        if (storedApiKey) {
-          resolvedConfig.apiKey = storedApiKey;
-          credentialSource = 'byok';
-        } else {
+        const cred = this.credentialStore.getExecutionCredential(resolvedProviderType);
+        if (cred.kind === 'blocked') {
           throw new Error(
-            `No API key configured for provider '${resolvedProviderType}' (${modelToUse}). Open AI Provider Connections in Settings to connect your ${resolvedProviderType} developer API key, or select an installed Local Offline Model.`
+            cred.recoveryHint ? `${cred.error} ${cred.recoveryHint}` : cred.error
           );
+        }
+        if (cred.kind === 'oauth_bearer') {
+          credentialSource = 'subscription';
+          let bearerToken = cred.token;
+          if (cred.needsRefresh && cred.refreshToken && resolvedProviderType === 'openai') {
+            const refreshed = await this.providerOAuthService.refreshOpenAIChatGPTToken(
+              cred.refreshToken
+            );
+            bearerToken = refreshed.accessToken;
+          }
+          resolvedConfig.apiKey = bearerToken;
+          if (cred.baseURL && !resolvedConfig.baseURL) {
+            resolvedConfig.baseURL = cred.baseURL;
+          }
+        } else {
+          resolvedConfig.apiKey = cred.token;
+          credentialSource = 'byok';
+          if (cred.baseURL && !resolvedConfig.baseURL) {
+            resolvedConfig.baseURL = cred.baseURL;
+          }
         }
       }
 
@@ -860,6 +954,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       resolvedConfig,
       sessionOptions,
       delegation,
+      credentialSource,
     };
   }
 

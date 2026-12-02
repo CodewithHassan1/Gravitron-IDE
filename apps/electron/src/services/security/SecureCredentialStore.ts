@@ -6,10 +6,17 @@ import {
   AgentProtocol,
   type CloudProviderId,
   type ConnectProviderRequestPayload,
+  type ProviderAccessLayer,
   type ProviderAuthMethod,
   type ProviderConnectionInfo,
   type ProviderConnectionStatus,
+  type SubscriptionEntitlementInfo,
 } from '@ag/protocol';
+import {
+  GOOGLE_AI_ENTITLEMENT_MATRIX,
+  resolveGoogleSubscriptionEntitlement,
+  resolveOpenAISubscriptionEntitlement,
+} from './ProviderSubscriptionMatrix';
 import { ProviderFactory } from '@ag/ai-providers';
 
 export type CloudProviderType = 'anthropic' | 'openai' | 'gemini';
@@ -55,9 +62,12 @@ export const SUPPORTED_PROVIDERS: Record<
 interface StoredConnectionMeta {
   status: ProviderConnectionStatus;
   authMethod: ProviderAuthMethod | null;
+  accessLayer: ProviderAccessLayer | null;
   availableModels: string[];
   accountIdentity?: string;
   projectId?: string;
+  organizationName?: string;
+  subscription?: SubscriptionEntitlementInfo;
   lastValidatedAt?: number;
   error?: string;
   recoveryHint?: string;
@@ -73,6 +83,11 @@ interface StoredConfigFile {
         baseURL?: string;
         encryptedKey?: string; // base64
         fallbackEncryptedKey?: string; // base64 fallback when safeStorage is unavailable
+        encryptedOAuthToken?: string;
+        fallbackEncryptedOAuthToken?: string;
+        encryptedOAuthRefreshToken?: string;
+        fallbackEncryptedOAuthRefreshToken?: string;
+        oauthExpiresAt?: number;
         connection?: StoredConnectionMeta;
       }
     >
@@ -81,11 +96,11 @@ interface StoredConfigFile {
 
 const PROVIDER_POLICY_NOTES: Record<CloudProviderId, string> = {
   gemini:
-    'Requires a Gemini Developer API key (Google AI Studio) or Google Cloud project credentials. Consumer Google AI Pro/Ultra subscriptions and Gravitron Google Sign-In do not grant Gemini API access.',
+    'Google AI Pro/Ultra (including Jio partner offers) are recognized when verified, while Google restricts third-party IDE execution to Gemini Developer API keys or Google Workspace/Cloud Code Assist projects.',
   openai:
-    'Requires an OpenAI Platform API key. ChatGPT Plus/Pro consumer plans do not automatically grant API access unless using an eligible official participating-app OAuth integration.',
+    'Supports Sign in with ChatGPT (Go, Plus, Pro, Business plan sharing) when Gravitron holds an approved OpenAI participating-app OAuth client ID (oaiapp_...), or OpenAI Platform API keys.',
   anthropic:
-    'Requires an Anthropic Console API key. Claude Pro/Max consumer subscriptions cannot be used as third-party API credentials per Anthropic policy.',
+    'Supports Anthropic Console Linked Billing (for eligible direct-pay Console organizations) and Anthropic Console API keys. Consumer Claude Pro/Max/Ultra plans cannot be used in third-party IDEs per Anthropic policy.',
 };
 
 const PROVIDER_DISPLAY_NAMES: Record<CloudProviderId, string> = {
@@ -95,9 +110,9 @@ const PROVIDER_DISPLAY_NAMES: Record<CloudProviderId, string> = {
 };
 
 const PROVIDER_SUPPORTED_AUTH_METHODS: Record<CloudProviderId, ProviderAuthMethod[]> = {
-  gemini: ['api_key', 'google_cloud_adc'],
-  openai: ['api_key', 'chatgpt_oauth'],
-  anthropic: ['api_key'],
+  gemini: ['google_ai_oauth', 'google_cloud_adc', 'api_key'],
+  openai: ['chatgpt_oauth', 'api_key'],
+  anthropic: ['anthropic_linked_billing', 'api_key'],
 };
 
 export class SecureCredentialStore {
@@ -106,6 +121,10 @@ export class SecureCredentialStore {
   private activeUserId = 'local-guest';
   private configFilePath: string;
   private inMemoryKeys = new Map<AgentProtocol.SupportedProviderType, string>();
+  private inMemoryOAuthTokens = new Map<
+    CloudProviderId,
+    { accessToken: string; refreshToken?: string; expiresAt?: number }
+  >();
   private activeProvider: AgentProtocol.SupportedProviderType = 'gemini';
   private providerModels = new Map<AgentProtocol.SupportedProviderType, string>();
   private providerBaseUrls = new Map<AgentProtocol.SupportedProviderType, string>();
@@ -150,6 +169,7 @@ export class SecureCredentialStore {
     }
 
     this.inMemoryKeys.clear();
+    this.inMemoryOAuthTokens.clear();
     this.providerModels.clear();
     this.providerBaseUrls.clear();
     this.connectionMeta.clear();
@@ -258,7 +278,29 @@ export class SecureCredentialStore {
             this.providerBaseUrls.set(p, data.baseURL);
           }
           if (data?.connection && (p === 'gemini' || p === 'openai' || p === 'anthropic')) {
-            this.connectionMeta.set(p, data.connection);
+            this.connectionMeta.set(p, {
+              ...data.connection,
+              accessLayer: data.connection.accessLayer ?? null,
+            });
+          }
+          if ((p === 'gemini' || p === 'openai' || p === 'anthropic') && (data?.encryptedOAuthToken || data?.fallbackEncryptedOAuthToken)) {
+            const access = data.encryptedOAuthToken
+              ? this.decryptString(data.encryptedOAuthToken, true)
+              : data.fallbackEncryptedOAuthToken
+                ? this.decryptString(data.fallbackEncryptedOAuthToken, false)
+                : null;
+            const refresh = data.encryptedOAuthRefreshToken
+              ? this.decryptString(data.encryptedOAuthRefreshToken, true)
+              : data.fallbackEncryptedOAuthRefreshToken
+                ? this.decryptString(data.fallbackEncryptedOAuthRefreshToken, false)
+                : null;
+            if (access) {
+              this.inMemoryOAuthTokens.set(p, {
+                accessToken: access,
+                refreshToken: refresh || undefined,
+                expiresAt: data.oauthExpiresAt,
+              });
+            }
           }
           if (data?.encryptedKey) {
             const appNotReady = Boolean(app?.isReady && !app.isReady());
@@ -302,12 +344,34 @@ export class SecureCredentialStore {
             ? this.connectionMeta.get(key)
             : undefined;
 
-        if (keyVal || modelVal || baseUrlVal || connMeta) {
+        const oauthVal =
+          key === 'gemini' || key === 'openai' || key === 'anthropic'
+            ? this.inMemoryOAuthTokens.get(key)
+            : undefined;
+
+        if (keyVal || oauthVal || modelVal || baseUrlVal || connMeta) {
           providersData[key] = {
             model: modelVal,
             baseURL: baseUrlVal,
+            oauthExpiresAt: oauthVal?.expiresAt,
             connection: connMeta,
           };
+          if (oauthVal?.accessToken) {
+            const enc = this.encryptString(oauthVal.accessToken);
+            if (enc.isSafeStorage) {
+              providersData[key]!.encryptedOAuthToken = enc.ciphertext;
+            } else {
+              providersData[key]!.fallbackEncryptedOAuthToken = enc.ciphertext;
+            }
+          }
+          if (oauthVal?.refreshToken) {
+            const enc = this.encryptString(oauthVal.refreshToken);
+            if (enc.isSafeStorage) {
+              providersData[key]!.encryptedOAuthRefreshToken = enc.ciphertext;
+            } else {
+              providersData[key]!.fallbackEncryptedOAuthRefreshToken = enc.ciphertext;
+            }
+          }
           if (keyVal) {
             const { ciphertext, isSafeStorage } = this.encryptString(keyVal);
             if (isSafeStorage) {
@@ -500,20 +564,47 @@ export class SecureCredentialStore {
     this.ensureLoaded();
     return (['gemini', 'openai', 'anthropic'] as CloudProviderId[]).map((providerType) => {
       const storedKey = this.getApiKey(providerType);
+      const storedOAuth = this.inMemoryOAuthTokens.get(providerType);
       const meta = this.connectionMeta.get(providerType);
+      const hasCredential = Boolean(storedKey || storedOAuth?.accessToken);
       const status: ProviderConnectionStatus = meta?.status
         ? meta.status
-        : storedKey
+        : hasCredential
           ? 'requires_attention'
           : 'not_connected';
+
+      const authMethod: ProviderAuthMethod | null =
+        meta?.authMethod ??
+        (storedOAuth?.accessToken
+          ? providerType === 'openai'
+            ? 'chatgpt_oauth'
+            : providerType === 'gemini'
+              ? 'google_ai_oauth'
+              : 'anthropic_linked_billing'
+          : storedKey
+            ? 'api_key'
+            : null);
+
+      const accessLayer: ProviderAccessLayer | null =
+        meta?.accessLayer ??
+        (authMethod === 'chatgpt_oauth' || authMethod === 'google_cloud_adc'
+          ? 'official_third_party_subscription'
+          : authMethod === 'google_ai_oauth'
+            ? 'consumer_subscription'
+            : authMethod === 'api_key' || authMethod === 'anthropic_linked_billing'
+              ? 'developer_api'
+              : null);
 
       return {
         providerType,
         displayName: PROVIDER_DISPLAY_NAMES[providerType],
         status,
-        authMethod: meta?.authMethod ?? (storedKey ? 'api_key' : null),
+        authMethod,
+        accessLayer,
         supportedAuthMethods: PROVIDER_SUPPORTED_AUTH_METHODS[providerType],
         accountIdentity: meta?.accountIdentity,
+        organizationName: meta?.organizationName,
+        subscription: meta?.subscription,
         keyHint: this.maskKeyHint(storedKey),
         projectId: meta?.projectId,
         availableModels: meta?.availableModels?.length
@@ -527,10 +618,16 @@ export class SecureCredentialStore {
         policyNote: PROVIDER_POLICY_NOTES[providerType],
         ...(providerType === 'openai'
           ? {
-              chatgptPlanEligibility: process.env.OPENAI_CHATGPT_OAUTH_CLIENT_ID
-                ? 'available'
-                : 'unavailable_pending_approval',
+              chatgptPlanEligibility:
+                authMethod === 'chatgpt_oauth' && status === 'connected'
+                  ? 'connected'
+                  : process.env.OPENAI_CHATGPT_OAUTH_CLIENT_ID
+                    ? 'available'
+                    : 'unavailable_pending_approval',
             }
+          : {}),
+        ...(providerType === 'gemini'
+          ? { googleSubscriptionMatrix: GOOGLE_AI_ENTITLEMENT_MATRIX }
           : {}),
       };
     });
@@ -540,35 +637,117 @@ export class SecureCredentialStore {
     payload: ConnectProviderRequestPayload
   ): Promise<ProviderConnectionInfo> {
     this.ensureLoaded();
-    const { providerType, authMethod, apiKey, baseURL, projectId, model } = payload;
+    const { providerType, authMethod, apiKey, baseURL, projectId, model, partnerHint, planHint } = payload;
 
     if (authMethod === 'chatgpt_oauth') {
       if (providerType !== 'openai' || !process.env.OPENAI_CHATGPT_OAUTH_CLIENT_ID) {
+        const subscription = resolveOpenAISubscriptionEntitlement({
+          planType: planHint || 'plus',
+          active: true,
+          executionPermitted: false,
+        });
         const meta: StoredConnectionMeta = {
           status: 'unsupported_subscription_auth',
           authMethod: 'chatgpt_oauth',
+          accessLayer: 'official_third_party_subscription',
+          subscription,
           availableModels: [],
           lastValidatedAt: Date.now(),
           error:
-            'Official "Sign in with ChatGPT" participating-app OAuth is not available/approved for this Gravitron build.',
+            'Official "Sign in with ChatGPT" participating-app OAuth is not configured/approved for this Gravitron build (OPENAI_CHATGPT_OAUTH_CLIENT_ID missing).',
           recoveryHint: 'Use an OpenAI Platform API key to connect OpenAI models.',
         };
         this.connectionMeta.set(providerType, meta);
         this.saveToDisk();
         return this.getProviderConnections().find((c) => c.providerType === providerType)!;
       }
-    }
 
-    if (authMethod === 'google_cloud_adc' && providerType === 'gemini') {
       const meta: StoredConnectionMeta = {
         status: 'requires_attention',
-        authMethod: 'google_cloud_adc',
-        projectId: projectId?.trim() || process.env.GOOGLE_CLOUD_PROJECT,
+        authMethod: 'chatgpt_oauth',
+        accessLayer: 'official_third_party_subscription',
+        availableModels: [],
+        lastValidatedAt: Date.now(),
+        error: 'Start browser sign-in via "Connect ChatGPT Account" to complete OAuth 2.0 + PKCE.',
+        recoveryHint: 'Click "Connect ChatGPT Account" to open auth.openai.com in your system browser.',
+      };
+      this.connectionMeta.set(providerType, meta);
+      this.saveToDisk();
+      return this.getProviderConnections().find((c) => c.providerType === providerType)!;
+    }
+
+    if (authMethod === 'google_ai_oauth' && providerType === 'gemini') {
+      const subscription = resolveGoogleSubscriptionEntitlement({
+        rawPlan: planHint || (partnerHint === 'partner_jio' ? 'google_ai_pro' : 'google_ai_free'),
+        origin: partnerHint || (planHint ? 'direct' : 'unknown'),
+        hasProjectLicense: Boolean(projectId?.trim()),
+      });
+      const meta: StoredConnectionMeta = {
+        status: subscription.thirdPartyExecutionPermitted
+          ? 'requires_attention'
+          : 'unsupported_subscription_auth',
+        authMethod: 'google_ai_oauth',
+        accessLayer: subscription.executionRoute,
+        subscription,
+        projectId: projectId?.trim(),
+        availableModels: [],
+        lastValidatedAt: Date.now(),
+        error: subscription.explanation,
+        recoveryHint:
+          'Consumer Google AI Free/Plus/Pro/Ultra memberships (including partner offers like Jio) cannot invoke third-party IDE execution directly. Use a Gemini Developer API key from Google AI Studio or an authorized Google Cloud Code Assist project.',
+      };
+      this.connectionMeta.set('gemini', meta);
+      this.saveToDisk();
+      return this.getProviderConnections().find((c) => c.providerType === 'gemini')!;
+    }
+
+    if (authMethod === 'anthropic_linked_billing' && providerType === 'anthropic') {
+      const subscription: SubscriptionEntitlementInfo = {
+        tierId: 'anthropic_linked_billing_unconfigured',
+        tierDisplayName: 'Anthropic Console Linked Billing',
+        origin: 'developer_platform',
+        originLabel: 'Anthropic Console',
+        active: false,
+        thirdPartyExecutionPermitted: false,
+        executionRoute: 'developer_api',
+        explanation:
+          'Anthropic Linked Billing only covers direct-pay Claude Platform (Console) organizations and explicitly excludes Claude Pro, Max, Ultra, and Team consumer subscriptions.',
+      };
+      const meta: StoredConnectionMeta = {
+        status: 'unsupported_subscription_auth',
+        authMethod: 'anthropic_linked_billing',
+        accessLayer: 'consumer_subscription',
+        subscription,
         availableModels: [],
         lastValidatedAt: Date.now(),
         error:
-          'Google Cloud ADC / Vertex AI requires an authorized ADC environment; use a Gemini Developer API key for direct desktop access.',
-        recoveryHint: 'Obtain a Gemini Developer API key from Google AI Studio and connect via API Key.',
+          'Anthropic Linked Billing OAuth is not configured for this build, and consumer Claude Pro/Max/Ultra subscriptions cannot authorize third-party IDEs.',
+        recoveryHint: 'Obtain a Claude Platform API key (`sk-ant-...`) from console.anthropic.com and connect via API Key.',
+      };
+      this.connectionMeta.set('anthropic', meta);
+      this.saveToDisk();
+      return this.getProviderConnections().find((c) => c.providerType === 'anthropic')!;
+    }
+
+    if (authMethod === 'google_cloud_adc' && providerType === 'gemini') {
+      const resolvedProject = projectId?.trim() || process.env.GOOGLE_CLOUD_PROJECT;
+      const subscription = resolveGoogleSubscriptionEntitlement({
+        rawPlan: 'gemini_code_assist',
+        origin: 'workspace_org',
+        active: false,
+        hasProjectLicense: false,
+      });
+      const meta: StoredConnectionMeta = {
+        status: 'requires_attention',
+        authMethod: 'google_cloud_adc',
+        accessLayer: 'official_third_party_subscription',
+        subscription,
+        projectId: resolvedProject,
+        availableModels: [],
+        lastValidatedAt: Date.now(),
+        error:
+          'Google Cloud ADC / Gemini Code Assist requires an authorized Google Workspace/Cloud Code Assist project; use a Gemini Developer API key for direct desktop access.',
+        recoveryHint: 'Obtain a Gemini Developer API key from Google AI Studio or configure a licensed Code Assist GCP project.',
       };
       this.connectionMeta.set('gemini', meta);
       this.saveToDisk();
@@ -580,6 +759,7 @@ export class SecureCredentialStore {
       const meta: StoredConnectionMeta = {
         status: 'invalid_credentials',
         authMethod: 'api_key',
+        accessLayer: 'developer_api',
         availableModels: [],
         lastValidatedAt: Date.now(),
         error: `No API key provided for ${PROVIDER_DISPLAY_NAMES[providerType]}.`,
@@ -603,9 +783,40 @@ export class SecureCredentialStore {
       }
     }
 
+    const apiSubscription: SubscriptionEntitlementInfo =
+      providerType === 'gemini'
+        ? resolveGoogleSubscriptionEntitlement({
+            rawPlan: 'gemini_developer_api',
+            origin: 'developer_platform',
+            active: validation.status === 'connected',
+          })
+        : providerType === 'openai'
+          ? {
+              tierId: 'openai_platform_api',
+              tierDisplayName: 'OpenAI Platform API',
+              origin: 'developer_platform',
+              originLabel: 'OpenAI Platform',
+              active: validation.status === 'connected',
+              thirdPartyExecutionPermitted: validation.status === 'connected',
+              executionRoute: 'developer_api',
+              explanation: 'Authorized via OpenAI Platform developer API key.',
+            }
+          : {
+              tierId: 'anthropic_console_api',
+              tierDisplayName: 'Anthropic Console API',
+              origin: 'developer_platform',
+              originLabel: 'Anthropic Console',
+              active: validation.status === 'connected',
+              thirdPartyExecutionPermitted: validation.status === 'connected',
+              executionRoute: 'developer_api',
+              explanation: 'Authorized via Claude Platform (Console) developer API key.',
+            };
+
     this.connectionMeta.set(providerType, {
       status: validation.status,
       authMethod: 'api_key',
+      accessLayer: 'developer_api',
+      subscription: apiSubscription,
       availableModels: validation.availableModels,
       accountIdentity: validation.accountIdentity,
       projectId: projectId?.trim(),
@@ -621,11 +832,218 @@ export class SecureCredentialStore {
   public disconnectProvider(providerType: CloudProviderId): ProviderConnectionInfo[] {
     this.ensureLoaded();
     this.inMemoryKeys.delete(providerType);
+    this.inMemoryOAuthTokens.delete(providerType);
     this.providerModels.delete(providerType);
     this.providerBaseUrls.delete(providerType);
     this.connectionMeta.delete(providerType);
     this.saveToDisk();
     return this.getProviderConnections();
+  }
+
+  public saveOAuthConnection(params: {
+    providerType: CloudProviderId;
+    status: ProviderConnectionStatus;
+    authMethod: ProviderAuthMethod;
+    accessLayer: ProviderAccessLayer;
+    accountIdentity?: string;
+    organizationName?: string;
+    projectId?: string;
+    subscription?: SubscriptionEntitlementInfo;
+    availableModels: string[];
+    accessToken?: string;
+    refreshToken?: string;
+    expiresAt?: number;
+    baseURL?: string;
+    error?: string;
+    recoveryHint?: string;
+  }): ProviderConnectionInfo {
+    this.ensureLoaded();
+    if (params.accessToken) {
+      this.inMemoryOAuthTokens.set(params.providerType, {
+        accessToken: params.accessToken,
+        refreshToken: params.refreshToken,
+        expiresAt: params.expiresAt,
+      });
+    } else {
+      this.inMemoryOAuthTokens.delete(params.providerType);
+    }
+
+    if (params.baseURL?.trim()) {
+      this.providerBaseUrls.set(params.providerType, params.baseURL.trim());
+    }
+    if (
+      params.status === 'connected' &&
+      params.availableModels.length > 0 &&
+      params.subscription?.thirdPartyExecutionPermitted !== false &&
+      !this.providerModels.has(params.providerType)
+    ) {
+      this.providerModels.set(params.providerType, params.availableModels[0]);
+    }
+
+    this.connectionMeta.set(params.providerType, {
+      status: params.status,
+      authMethod: params.authMethod,
+      accessLayer: params.accessLayer,
+      accountIdentity: params.accountIdentity,
+      organizationName: params.organizationName,
+      projectId: params.projectId,
+      subscription: params.subscription,
+      availableModels: params.availableModels,
+      lastValidatedAt: Date.now(),
+      error: params.error,
+      recoveryHint: params.recoveryHint,
+    });
+    this.saveToDisk();
+    return this.getProviderConnections().find((c) => c.providerType === params.providerType)!;
+  }
+
+  public getExecutionCredential(providerType: CloudProviderId):
+    | {
+        kind: 'api_key';
+        token: string;
+        authMethod: 'api_key';
+        accessLayer: 'developer_api';
+        baseURL?: string;
+      }
+    | {
+        kind: 'oauth_bearer';
+        token: string;
+        refreshToken?: string;
+        expiresAt?: number;
+        authMethod: ProviderAuthMethod;
+        accessLayer: ProviderAccessLayer;
+        baseURL?: string;
+        needsRefresh: boolean;
+      }
+    | {
+        kind: 'blocked';
+        status: ProviderConnectionStatus;
+        error: string;
+        recoveryHint?: string;
+      } {
+    this.ensureLoaded();
+    const meta = this.connectionMeta.get(providerType);
+    const baseURL = this.providerBaseUrls.get(providerType);
+    const activeAuth = meta?.authMethod;
+
+    // Never silently fall back from a subscription or restricted OAuth route to API billing.
+    if (activeAuth && activeAuth !== 'api_key') {
+      if (meta?.status === 'usage_limit_reached') {
+        return {
+          kind: 'blocked',
+          status: 'usage_limit_reached',
+          error:
+            meta.error ||
+            `${PROVIDER_DISPLAY_NAMES[providerType]} subscription usage limit reached. Gravitron will not automatically fall back to paid API billing.`,
+          recoveryHint:
+            meta.recoveryHint ||
+            'Wait for quota reset, switch to another connected provider or Local Qwen3-4B, or explicitly switch to an API key.',
+        };
+      }
+
+      if (meta?.subscription && !meta.subscription.thirdPartyExecutionPermitted) {
+        return {
+          kind: 'blocked',
+          status: 'unsupported_subscription_auth',
+          error: meta.error || meta.subscription.explanation,
+          recoveryHint:
+            meta.recoveryHint ||
+            `Connect an authorized ${PROVIDER_DISPLAY_NAMES[providerType]} Developer API key or switch to Local Qwen3-4B.`,
+        };
+      }
+
+      const oauth = this.inMemoryOAuthTokens.get(providerType);
+      if (!oauth?.accessToken) {
+        return {
+          kind: 'blocked',
+          status: meta?.status || 'auth_expired',
+          error:
+            meta?.error ||
+            `${PROVIDER_DISPLAY_NAMES[providerType]} subscription OAuth token is missing or expired.`,
+          recoveryHint:
+            meta?.recoveryHint || `Reconnect your ${PROVIDER_DISPLAY_NAMES[providerType]} account in Settings -> AI & Agents.`,
+        };
+      }
+
+      const needsRefresh = Boolean(oauth.expiresAt && oauth.expiresAt <= Date.now() + 30_000);
+      return {
+        kind: 'oauth_bearer',
+        token: oauth.accessToken,
+        refreshToken: oauth.refreshToken,
+        expiresAt: oauth.expiresAt,
+        authMethod: activeAuth,
+        accessLayer: meta?.accessLayer || 'official_third_party_subscription',
+        baseURL,
+        needsRefresh,
+      };
+    }
+
+    const apiKey = this.getApiKey(providerType);
+    if (apiKey) {
+      return {
+        kind: 'api_key',
+        token: apiKey,
+        authMethod: 'api_key',
+        accessLayer: 'developer_api',
+        baseURL,
+      };
+    }
+
+    return {
+      kind: 'blocked',
+      status: meta?.status || 'not_connected',
+      error:
+        meta?.error ||
+        `${PROVIDER_DISPLAY_NAMES[providerType]} is not connected. Connect an eligible subscription or API key in Settings -> AI & Agents.`,
+      recoveryHint: meta?.recoveryHint,
+    };
+  }
+
+  public updateOAuthTokens(
+    providerType: CloudProviderId,
+    accessToken: string,
+    refreshToken?: string,
+    expiresAt?: number
+  ): void {
+    this.ensureLoaded();
+    this.inMemoryOAuthTokens.set(providerType, {
+      accessToken,
+      refreshToken,
+      expiresAt,
+    });
+    const meta = this.connectionMeta.get(providerType);
+    if (meta) {
+      meta.status = 'connected';
+      meta.error = undefined;
+      meta.lastValidatedAt = Date.now();
+      this.connectionMeta.set(providerType, meta);
+    }
+    this.saveToDisk();
+  }
+
+  public markProviderRuntimeStatus(
+    providerType: CloudProviderId,
+    status: ProviderConnectionStatus,
+    error: string,
+    recoveryHint?: string
+  ): ProviderConnectionInfo {
+    this.ensureLoaded();
+    const prev = this.connectionMeta.get(providerType);
+    this.connectionMeta.set(providerType, {
+      authMethod: prev?.authMethod ?? null,
+      accessLayer: prev?.accessLayer ?? null,
+      accountIdentity: prev?.accountIdentity,
+      organizationName: prev?.organizationName,
+      projectId: prev?.projectId,
+      subscription: prev?.subscription,
+      availableModels: prev?.availableModels ?? [],
+      status,
+      lastValidatedAt: Date.now(),
+      error,
+      recoveryHint,
+    });
+    this.saveToDisk();
+    return this.getProviderConnections().find((c) => c.providerType === providerType)!;
   }
 
   private async validateAndDiscoverModels(

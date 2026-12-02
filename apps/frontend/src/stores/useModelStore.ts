@@ -30,6 +30,15 @@ interface ModelStoreState {
   clearEntitlements: () => Promise<void>;
   refreshProviderConnections: () => Promise<ProviderConnectionInfo[]>;
   connectProvider: (payload: ConnectProviderRequestPayload) => Promise<ProviderConnectionInfo | null>;
+  connectProviderOAuth: (payload: {
+    providerType: CloudProviderId;
+    authMethod?: ConnectProviderRequestPayload['authMethod'];
+    projectId?: string;
+    gatewayUrl?: string;
+    partnerHint?: ConnectProviderRequestPayload['partnerHint'];
+    planHint?: string;
+  }) => Promise<ProviderConnectionInfo | null>;
+  cancelProviderOAuth: () => Promise<void>;
   disconnectProvider: (providerType: CloudProviderId) => Promise<ProviderConnectionInfo[]>;
   syncActiveUser: (userId?: string | null) => Promise<void>;
   refreshLocalModels: () => Promise<LocalModelsSnapshot | null>;
@@ -96,6 +105,18 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     const updated = await agentManager.connectProvider(payload);
     await get().refreshProviderConnections();
     return updated;
+  },
+
+  connectProviderOAuth: async (payload) => {
+    if (!agentManager.isAvailable()) return null;
+    const updated = await agentManager.connectProviderOAuth(payload);
+    await get().refreshProviderConnections();
+    return updated;
+  },
+
+  cancelProviderOAuth: async () => {
+    if (!agentManager.isAvailable()) return;
+    await agentManager.cancelProviderOAuth();
   },
 
   disconnectProvider: async (providerType) => {
