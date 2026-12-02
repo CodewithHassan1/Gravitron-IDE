@@ -299,17 +299,31 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
     expect(blocked.error).toContain('excluded or not on the approved allowlist');
   });
 
-  it('fails closed in packaged production mode when Gateway URL or AGENT_HOST_SECRET is missing', async () => {
+  it('fails closed in packaged production mode only when Gateway URL is missing, and succeeds with user JWT without AGENT_HOST_SECRET or INTERNAL_PUBLIC_KEY', async () => {
     const prevPackaged = process.env.IS_PACKAGED;
+    const prevNodeEnv = process.env.NODE_ENV;
     const prevAgentGateway = process.env.AGENT_GATEWAY_URL;
     const prevGateway = process.env.GATEWAY_URL;
     const prevSecret = process.env.AGENT_HOST_SECRET;
+    const prevPublicKey = process.env.INTERNAL_PUBLIC_KEY;
+    const originalFetch = globalThis.fetch;
 
     try {
       process.env.IS_PACKAGED = 'true';
+      process.env.NODE_ENV = 'production';
       delete process.env.AGENT_GATEWAY_URL;
       delete process.env.GATEWAY_URL;
       delete process.env.AGENT_HOST_SECRET;
+      delete process.env.INTERNAL_PUBLIC_KEY;
+
+      let gatewayConfigUrl: string | null = null;
+      const mockConfigService = {
+        getConfig: () => ({
+          gatewayUrl: gatewayConfigUrl,
+          isPackaged: true,
+          source: 'config-file',
+        }),
+      };
 
       vi.resetModules();
       const { AgentIpcService } = await import('../AgentIpcService');
@@ -317,13 +331,17 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
         MOCK_WINDOW,
         MOCK_WORKSPACE,
         MOCK_EXECUTION,
-        MOCK_INTELLIGENCE
+        MOCK_INTELLIGENCE,
+        undefined,
+        undefined,
+        mockConfigService as any
       );
 
       const startHandler = service
         .registerHandlers()
         .find((h) => h.channel === Channels.Agent.StartRequest)!;
 
+      // Without Gateway URL configured anywhere, packaged mode still fails closed.
       await expect(
         startHandler.handler(
           {
@@ -338,29 +356,154 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
         )
       ).rejects.toThrow('Gateway URL is not configured');
 
-      process.env.GATEWAY_URL = 'https://gateway.example.com';
-      await expect(
-        startHandler.handler(
-          {
-            workspaceId: 'ws-prod-1',
-            conversationId: 'c-prod-1',
-            prompt: 'test',
-            providerType: 'anthropic',
-            providerConfig: {},
-            accessToken: 'valid.user.jwt',
-          },
-          { requestId: 'req-prod-fail-2' } as any
-        )
-      ).rejects.toThrow('AGENT_HOST_SECRET is not configured');
+      // With Server Settings gatewayUrl configured and NO AGENT_HOST_SECRET /
+      // INTERNAL_PUBLIC_KEY env vars, packaged Windows clients authenticate with
+      // the user's JWT and fetch/cache the Gateway verification public key.
+      gatewayConfigUrl = 'https://gateway.example.com/';
+      const primaryPair = await generateKeyPair('ES256', { extractable: true });
+      const primaryPublicPem = await exportSPKI(primaryPair.publicKey);
+      const rotatedPair = await generateKeyPair('ES256', { extractable: true });
+      const rotatedPublicPem = await exportSPKI(rotatedPair.publicKey);
+      let useRotatedKey = false;
+      let keyFetchCount = 0;
+      const prodRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+
+      const signWithPair = async (
+        pair: Awaited<ReturnType<typeof generateKeyPair>>,
+        executionId: string,
+        jti: string
+      ) =>
+        new SignJWT({
+          purpose: 'agent_delegation',
+          execution_id: executionId,
+          user_id: 'user-bob',
+          org_id: 'org_alpha',
+          scope: 'agent:execute',
+        })
+          .setProtectedHeader({ alg: 'ES256' })
+          .setIssuedAt()
+          .setExpirationTime('15m')
+          .setIssuer('ag-internal-gateway')
+          .setAudience('worker-ai')
+          .setJti(jti)
+          .sign(pair.privateKey);
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: any, init?: any) => {
+          const url = typeof input === 'string' ? input : (input as Request).url;
+          const headers = (init?.headers || {}) as Record<string, string>;
+          prodRequests.push({ url, headers });
+
+          if (url === 'https://gateway.example.com/api/v1/agent/delegations') {
+            const activePair = useRotatedKey ? rotatedPair : primaryPair;
+            const executionId = useRotatedKey ? 'exec-prod-rotated' : 'exec-prod-1';
+            const jti = useRotatedKey ? 'jti-prod-rot' : 'jti-prod-1';
+            const token = await signWithPair(activePair, executionId, jti);
+
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                delegation: token,
+                executionId,
+                userId: 'user-bob',
+                orgId: 'org_alpha',
+                scope: 'agent:execute',
+              }),
+            } as any;
+          }
+
+          if (url === 'https://gateway.example.com/api/v1/agent/delegation-key') {
+            keyFetchCount += 1;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                publicKey: useRotatedKey ? rotatedPublicPem : primaryPublicPem,
+                algorithm: 'ES256',
+                issuer: 'ag-internal-gateway',
+                audience: 'worker-ai',
+              }),
+            } as any;
+          }
+
+          throw new Error(`Unexpected fetch: ${url}`);
+        })
+      );
+
+      runtimeMock.startAgent.mockClear();
+
+      const res1 = await startHandler.handler(
+        {
+          workspaceId: 'ws-prod-1',
+          conversationId: 'c-prod-1',
+          prompt: 'first packaged run',
+          providerType: 'anthropic',
+          providerConfig: {},
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'req-prod-ok-1' } as any
+      );
+      expect(res1.payload).toEqual({ agentId: 'agent-abc' });
+      expect(prodRequests[0].url).toBe('https://gateway.example.com/api/v1/agent/delegations');
+      expect(prodRequests[0].headers['Authorization']).toBe('Bearer valid.user.jwt');
+      expect(prodRequests[0].headers['X-Agent-Host-Token']).toBeUndefined();
+      expect(keyFetchCount).toBe(1);
+      expect(runtimeMock.startAgent.mock.calls[0][6]).toMatchObject({
+        executionId: 'exec-prod-1',
+        userId: 'user-bob',
+        orgId: 'org_alpha',
+        scope: 'agent:execute',
+      });
+
+      // Second call reuses the cached Gateway public key without re-fetching it.
+      await startHandler.handler(
+        {
+          workspaceId: 'ws-prod-1',
+          conversationId: 'c-prod-2',
+          prompt: 'second packaged run',
+          providerType: 'anthropic',
+          providerConfig: {},
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'req-prod-ok-2' } as any
+      );
+      expect(keyFetchCount).toBe(1);
+
+      // If Gateway rotates its signing key while cached, Electron refreshes the key once and succeeds.
+      useRotatedKey = true;
+      const res3 = await startHandler.handler(
+        {
+          workspaceId: 'ws-prod-1',
+          conversationId: 'c-prod-3',
+          prompt: 'rotated key run',
+          providerType: 'anthropic',
+          providerConfig: {},
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'req-prod-ok-3' } as any
+      );
+      expect(res3.payload).toEqual({ agentId: 'agent-abc' });
+      expect(keyFetchCount).toBe(2);
+      expect(runtimeMock.startAgent.mock.calls[2][6]).toMatchObject({
+        executionId: 'exec-prod-rotated',
+        jti: 'jti-prod-rot',
+      });
     } finally {
+      vi.stubGlobal('fetch', originalFetch);
       if (prevPackaged !== undefined) process.env.IS_PACKAGED = prevPackaged;
       else delete process.env.IS_PACKAGED;
+      if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+      else delete process.env.NODE_ENV;
       if (prevAgentGateway !== undefined) process.env.AGENT_GATEWAY_URL = prevAgentGateway;
       else delete process.env.AGENT_GATEWAY_URL;
       if (prevGateway !== undefined) process.env.GATEWAY_URL = prevGateway;
       else delete process.env.GATEWAY_URL;
       if (prevSecret !== undefined) process.env.AGENT_HOST_SECRET = prevSecret;
       else delete process.env.AGENT_HOST_SECRET;
+      if (prevPublicKey !== undefined) process.env.INTERNAL_PUBLIC_KEY = prevPublicKey;
+      else delete process.env.INTERNAL_PUBLIC_KEY;
     }
   });
 });

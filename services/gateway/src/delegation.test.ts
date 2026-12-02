@@ -183,7 +183,16 @@ describe('PHASE 8.3 Gateway Delegation Boundaries', () => {
     expect(typeof payload.exp).toBe('number');
   });
 
-  it('delegations endpoint (trusted execution host) requires the agent host secret', async () => {
+  it('delegations endpoint rejects requests without a valid external JWT', async () => {
+    const res = await fastify.inject({
+      method: 'POST',
+      url: '/api/v1/agent/delegations',
+      payload: { workspaceId: 'ws-1' },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('delegations endpoint issues an execution-bound delegation for an authenticated desktop user session without host secret', async () => {
     const externalToken = await signExternalToken();
     const res = await fastify.inject({
       method: 'POST',
@@ -191,7 +200,16 @@ describe('PHASE 8.3 Gateway Delegation Boundaries', () => {
       headers: { authorization: `Bearer ${externalToken}` },
       payload: { workspaceId: 'ws-1' },
     });
-    expect(res.statusCode).toBe(403);
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.delegation).toBeDefined();
+    expect(body.executionId).toBe(EXECUTION_ID);
+    expect(body.orgId).toBe(EXTERNAL_ORG);
+
+    const { payload } = await verifyWithGatewayPublic(body.delegation);
+    expect(payload.purpose).toBe('agent_delegation');
+    expect(payload.execution_id).toBe(EXECUTION_ID);
+    expect(typeof payload.jti).toBe('string');
   });
 
   it('delegations endpoint denies a forged host secret', async () => {
@@ -205,7 +223,7 @@ describe('PHASE 8.3 Gateway Delegation Boundaries', () => {
     expect(res.statusCode).toBe(403);
   });
 
-  it('delegations endpoint returns an ephemeral execution-bound delegation only to a trusted host', async () => {
+  it('delegations endpoint also accepts an explicit valid host secret', async () => {
     process.env.AGENT_HOST_SECRET = 'local-dev-host-secret';
     const externalToken = await signExternalToken();
     const res = await fastify.inject({
@@ -228,5 +246,40 @@ describe('PHASE 8.3 Gateway Delegation Boundaries', () => {
     expect(payload.purpose).toBe('agent_delegation');
     expect(payload.execution_id).toBe(EXECUTION_ID);
     expect(typeof payload.jti).toBe('string');
+  });
+
+  it('delegation-key endpoint requires authentication and returns the Gateway public verification key', async () => {
+    const unauthRes = await fastify.inject({
+      method: 'GET',
+      url: '/api/v1/agent/delegation-key',
+    });
+    expect(unauthRes.statusCode).toBe(401);
+
+    const externalToken = await signExternalToken();
+    const keyRes = await fastify.inject({
+      method: 'GET',
+      url: '/api/v1/agent/delegation-key',
+      headers: { authorization: `Bearer ${externalToken}` },
+    });
+    expect(keyRes.statusCode).toBe(200);
+    const keyBody = keyRes.json();
+    expect(keyBody.algorithm).toBe('ES256');
+    expect(keyBody.issuer).toBe('ag-internal-gateway');
+    expect(keyBody.audience).toBe('worker-ai');
+    expect(typeof keyBody.publicKey).toBe('string');
+
+    const delRes = await fastify.inject({
+      method: 'POST',
+      url: '/api/v1/agent/delegations',
+      headers: { authorization: `Bearer ${externalToken}` },
+      payload: { workspaceId: 'ws-1' },
+    });
+    expect(delRes.statusCode).toBe(200);
+    const key = await importSPKI(keyBody.publicKey, 'ES256');
+    const { payload } = await jwtVerify(delRes.json().delegation, key, {
+      issuer: 'ag-internal-gateway',
+      audience: 'worker-ai',
+    });
+    expect(payload.execution_id).toBe(EXECUTION_ID);
   });
 });

@@ -2,6 +2,7 @@ import Fastify, { FastifyRequest, FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import * as fs from 'fs';
 import * as path from 'path';
+import { createPrivateKey, createPublicKey, timingSafeEqual } from 'crypto';
 import { validateConfig } from '@ag/config';
 import { AGError } from '@ag/errors';
 import { AGLogger } from '@ag/logger';
@@ -49,10 +50,23 @@ const authRateLimitPreHandler = async (
 };
 
 let gatewayIssuer: S2SIssuer;
+let gatewayPublicPem = '';
 let externalJWKS: ReturnType<typeof createRemoteJWKSet>;
 let authIssuer = 'https://auth.ag-ide.local';
 let authAudience = 'ag-ide-platform';
 const agentHostSecret = process.env.AGENT_HOST_SECRET || 'local-dev-host-secret';
+
+function isValidAgentHostToken(provided: unknown, expected: string): boolean {
+  if (typeof provided !== 'string' || provided.length === 0) {
+    return false;
+  }
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
 
 // Register CORS plugin
 fastify.register(cors, {
@@ -1225,16 +1239,45 @@ fastify.post(
   }
 );
 
-// Trusted execution-host exchange. Returns the raw delegation ONLY to a
-// host that proves possession of the agent host secret (e.g. the Electron
-// main process). The renderer/frontend must never receive or forward a raw
-// delegation token. The token is ephemeral and is never persisted.
+// Authenticated public-key discovery for desktop execution hosts.
+// Allows packaged desktop clients to verify Gateway-signed ES256 delegations
+// locally without baking or configuring INTERNAL_PUBLIC_KEY on end-user machines.
+fastify.get(
+  '/api/v1/agent/delegation-key',
+  { preHandler: authenticateAndInjectS2S },
+  async (_request: FastifyRequest, reply: FastifyReply) => {
+    if (!gatewayPublicPem) {
+      return reply.status(503).send({ error: 'Delegation verification key not initialized' });
+    }
+    return reply.send({
+      publicKey: gatewayPublicPem,
+      algorithm: 'ES256',
+      issuer: 'ag-internal-gateway',
+      audience: 'worker-ai',
+    });
+  }
+);
+
+// Desktop & trusted execution-host exchange. Authenticates via the signed-in
+// user's verified external JWT (exchanged server-side into an internal S2S
+// authorization request). If an optional X-Agent-Host-Token header is provided,
+// it must match the configured AGENT_HOST_SECRET; packaged desktop clients
+// omit the server-only host secret and authenticate via the user session JWT.
+// The renderer/frontend must never receive or forward a raw delegation token.
 fastify.post(
   '/api/v1/agent/delegations',
   { preHandler: authenticateAndInjectS2S },
   async (request: FastifyRequest, reply: FastifyReply) => {
+    const externalContext = (request as any).externalContext as
+      | { userId?: string; orgId?: string }
+      | undefined;
+    if (!externalContext?.userId) {
+      return reply.status(401).send({ error: 'Authenticated user session required' });
+    }
+
     const hostToken = request.headers['x-agent-host-token'];
-    if (!hostToken || hostToken !== agentHostSecret) {
+    const expectedHostSecret = process.env.AGENT_HOST_SECRET || agentHostSecret;
+    if (hostToken !== undefined && !isValidAgentHostToken(hostToken, expectedHostSecret)) {
       return reply.status(403).send({ error: 'Not an authorized agent execution host' });
     }
 
@@ -1625,6 +1668,7 @@ fastify.setErrorHandler((error, request: FastifyRequest, reply: FastifyReply) =>
  */
 async function initializeTrustMaterial(): Promise<{
   issuer: S2SIssuer;
+  publicKeyPem: string;
   jwks: ReturnType<typeof createRemoteJWKSet>;
   authIssuer: string;
   authAudience: string;
@@ -1635,8 +1679,12 @@ async function initializeTrustMaterial(): Promise<{
       'GATEWAY_PRIVATE_KEY is missing from environment. Cannot instantiate S2SIssuer.'
     );
   }
-  const privateKey = await importPKCS8(gatewayPrivateKeyStr, 'ES256');
+  const normalizedPrivatePem = gatewayPrivateKeyStr.replace(/\\n/g, '\n').trim();
+  const privateKey = await importPKCS8(normalizedPrivatePem, 'ES256');
   const issuer = new S2SIssuer(privateKey);
+  const publicKeyPem = createPublicKey(
+    createPrivateKey({ key: normalizedPrivatePem, format: 'pem' })
+  ).export({ type: 'spki', format: 'pem' }) as string;
 
   const authJwksUrl =
     process.env.AUTH_JWKS_URL ||
@@ -1652,13 +1700,20 @@ async function initializeTrustMaterial(): Promise<{
   if (process.env.AUTH_ISSUER) configuredAuthIssuer = process.env.AUTH_ISSUER;
   if (process.env.AUTH_AUDIENCE) configuredAuthAudience = process.env.AUTH_AUDIENCE;
 
-  return { issuer, jwks, authIssuer: configuredAuthIssuer, authAudience: configuredAuthAudience };
+  return {
+    issuer,
+    publicKeyPem,
+    jwks,
+    authIssuer: configuredAuthIssuer,
+    authAudience: configuredAuthAudience,
+  };
 }
 
 const start = async () => {
   try {
     const trust = await initializeTrustMaterial();
     gatewayIssuer = trust.issuer;
+    gatewayPublicPem = trust.publicKeyPem;
     externalJWKS = trust.jwks;
     authIssuer = trust.authIssuer;
     authAudience = trust.authAudience;
@@ -1683,6 +1738,7 @@ export async function buildGateway(options?: {
   }
   const trust = await initializeTrustMaterial();
   gatewayIssuer = trust.issuer;
+  gatewayPublicPem = trust.publicKeyPem;
   externalJWKS = trust.jwks;
   authIssuer = trust.authIssuer;
   authAudience = trust.authAudience;

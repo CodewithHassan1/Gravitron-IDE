@@ -78,6 +78,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   private routerLastError?: string;
   private orchestrators = new Map<string, MultiAgentOrchestrator>();
   private sharedRouter = new DynamicSpecialistRouter();
+  private readonly cachedPublicKeys = new Map<string, string>();
 
   constructor(
     windowService: WindowService,
@@ -141,11 +142,11 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   private getGatewayUrl(): string {
     const envUrl = process.env.AGENT_GATEWAY_URL || process.env.GATEWAY_URL;
     if (envUrl && envUrl.trim().length > 0) {
-      return envUrl.trim();
+      return envUrl.trim().replace(/\/+$/, '');
     }
     const configuredUrl = this.configService?.getConfig().gatewayUrl;
     if (configuredUrl && configuredUrl.trim().length > 0) {
-      return configuredUrl.trim();
+      return configuredUrl.trim().replace(/\/+$/, '');
     }
     if (!this.isProductionMode()) {
       return 'http://localhost:8080';
@@ -155,35 +156,69 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     );
   }
 
-  private getAgentHostSecret(): string {
+  private getOptionalAgentHostSecret(): string | undefined {
     const fromEnv = process.env.AGENT_HOST_SECRET;
     if (fromEnv && fromEnv.trim().length > 0) {
       return fromEnv.trim();
     }
-    // Match development convention in services/gateway/src/index.ts:52
-    if (!this.isProductionMode()) {
-      return 'local-dev-host-secret';
-    }
-    throw new Error(
-      'AGENT_HOST_SECRET is not configured; agent execution host cannot exchange a delegation'
-    );
+    return undefined;
   }
 
-  private getInternalPublicKey(): string {
+  private getEnvInternalPublicKey(): string | undefined {
     const pubKey = process.env.INTERNAL_PUBLIC_KEY;
     if (!pubKey || pubKey.trim().length === 0) {
-      throw new Error('INTERNAL_PUBLIC_KEY is not configured; cannot verify the agent delegation');
+      return undefined;
     }
-    return pubKey;
+    return pubKey.replace(/\\n/g, '\n').trim();
+  }
+
+  private async fetchGatewayPublicKey(gatewayUrl: string, accessToken: string): Promise<string> {
+    let res: Response;
+    try {
+      res = await fetch(`${gatewayUrl}/api/v1/agent/delegation-key`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+    } catch (networkErr: unknown) {
+      const reason = networkErr instanceof Error ? networkErr.message : String(networkErr);
+      throw new Error(
+        `Failed to connect to Gateway at ${gatewayUrl}: ${reason}. Ensure the Gateway service is running.`
+      );
+    }
+
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody?.error) detail = `: ${errBody.error}`;
+      } catch {
+        // Ignore JSON parse failures
+      }
+      throw new Error(`Failed to retrieve delegation verification key (${res.status})${detail}`);
+    }
+
+    const body = (await res.json()) as { publicKey?: unknown };
+    const pem =
+      typeof body?.publicKey === 'string' ? body.publicKey.replace(/\\n/g, '\n').trim() : '';
+    if (!pem) {
+      throw new Error('Gateway returned an invalid delegation verification key');
+    }
+
+    this.cachedPublicKeys.set(gatewayUrl, pem);
+    return pem;
   }
 
   /**
    * Exchanges the renderer's access token for an ephemeral, execution-bound
    * agent delegation at the Gateway (the sole trusted delegation issuer), then
-   * cryptographically verifies it against the public key and the execution
-   * binding. Only metadata (never the raw bearer token) is returned for the
-   * session context. If the main process lacks the configured secrets, agent
-   * execution fails closed rather than running unbound.
+   * cryptographically verifies it against the Gateway's ES256 public key and
+   * execution binding. Packaged desktop clients authenticate solely with the
+   * signed-in user's session JWT and resolve the public verification key from
+   * Gateway (or INTERNAL_PUBLIC_KEY when explicitly pinned), without requiring
+   * server-side AGENT_HOST_SECRET on end-user machines. Only metadata (never
+   * the raw bearer token) is returned for the session context.
    */
   private async authorizeAgentExecution(
     workspaceId: string,
@@ -193,30 +228,33 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     credentialSource?: 'subscription' | 'byok' | 'local'
   ): Promise<DelegationContext> {
     const gatewayUrl = this.getGatewayUrl();
-    const hostSecret = this.getAgentHostSecret();
-    const internalPublicKey = this.getInternalPublicKey();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    };
+    const hostSecret = this.getOptionalAgentHostSecret();
+    if (hostSecret) {
+      headers['X-Agent-Host-Token'] = hostSecret;
+    }
 
     let exchangeResponse: Response;
     try {
       exchangeResponse = await fetch(`${gatewayUrl}/api/v1/agent/delegations`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-          'X-Agent-Host-Token': hostSecret,
-        },
+        headers,
         body: JSON.stringify({ workspaceId, orgId, model, credentialSource }),
       });
-    } catch (networkErr: any) {
+    } catch (networkErr: unknown) {
+      const reason = networkErr instanceof Error ? networkErr.message : String(networkErr);
       throw new Error(
-        `Failed to connect to Gateway at ${gatewayUrl}: ${networkErr.message}. Ensure the Gateway service is running.`
+        `Failed to connect to Gateway at ${gatewayUrl}: ${reason}. Ensure the Gateway service is running.`
       );
     }
 
     if (!exchangeResponse.ok) {
       let detail = '';
       try {
-        const errBody = (await exchangeResponse.json()) as any;
+        const errBody = (await exchangeResponse.json()) as { error?: string };
         if (errBody?.error) detail = `: ${errBody.error}`;
       } catch {
         // Ignore JSON parse failures
@@ -224,15 +262,48 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       throw new Error(`Delegation exchange failed (${exchangeResponse.status})${detail}`);
     }
 
-    const exchanged = (await exchangeResponse.json()) as any;
+    const exchanged = (await exchangeResponse.json()) as {
+      delegation?: string;
+      executionId?: string;
+    };
+    if (!exchanged?.delegation || !exchanged?.executionId) {
+      throw new Error('Delegation exchange response is missing delegation or executionId');
+    }
+
+    let internalPublicKey = this.getEnvInternalPublicKey();
+    let usedCachedKey = false;
+    if (!internalPublicKey) {
+      const cached = this.cachedPublicKeys.get(gatewayUrl);
+      if (cached) {
+        internalPublicKey = cached;
+        usedCachedKey = true;
+      } else {
+        internalPublicKey = await this.fetchGatewayPublicKey(gatewayUrl, accessToken);
+      }
+    }
 
     // Verify before the runtime may start. The raw delegation token exists
     // only in this function's local scope and is never stored or forwarded.
-    return verifyDelegationWithPublicKey(
-      exchanged.delegation,
-      internalPublicKey,
-      exchanged.executionId
-    );
+    try {
+      return await verifyDelegationWithPublicKey(
+        exchanged.delegation,
+        internalPublicKey,
+        exchanged.executionId
+      );
+    } catch (verifyErr) {
+      if (usedCachedKey) {
+        this.cachedPublicKeys.delete(gatewayUrl);
+        const refreshedKey = await this.fetchGatewayPublicKey(gatewayUrl, accessToken);
+        if (refreshedKey !== internalPublicKey) {
+          return await verifyDelegationWithPublicKey(
+            exchanged.delegation,
+            refreshedKey,
+            exchanged.executionId
+          );
+        }
+      }
+      throw verifyErr;
+    }
   }
 
   public registerHandlers(): Array<{
@@ -921,7 +992,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     } catch (authErr: any) {
       const msg = String(authErr?.message || '');
       const isOfflineLocalAllowed =
-        /Failed to connect to Gateway|Gateway URL is not configured|AGENT_HOST_SECRET is not configured|INTERNAL_PUBLIC_KEY is not configured|fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(
+        /Failed to connect to Gateway|Gateway URL is not configured|INTERNAL_PUBLIC_KEY is not configured|fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(
           msg
         );
       if (resolvedProviderType === 'local' && (isOfflineLocalAllowed || !accessToken)) {
