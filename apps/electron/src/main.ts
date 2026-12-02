@@ -84,6 +84,7 @@ import { WebSocketTerminalServer } from './services/WebSocketTerminalServer';
 import { IntelligenceManager } from './services/IntelligenceManager';
 import { AgentIpcService } from './services/AgentIpcService';
 import { GoogleOAuthService } from './services/GoogleOAuthService';
+import { UpdateService } from './services/UpdateService';
 import { ConfigService } from './services/ConfigService';
 import { ModelManagerService } from './services/models/ModelManagerService';
 import { GitService } from './services/GitService';
@@ -212,6 +213,31 @@ host.getServiceContainer().register(
     windowService,
     configService
   )
+);
+
+host.getServiceContainer().register(
+  new UpdateService(windowService, () => {
+    const reasons: string[] = [];
+    let activeAgentTasks = 0;
+    let activeTerminals = 0;
+    try {
+      const agentSvc = host.getServiceContainer().get<AgentIpcService>(ServiceIds.AgentIpc);
+      activeAgentTasks = agentSvc?.getActiveSessionCount?.() || 0;
+      if (activeAgentTasks > 0) reasons.push(`${activeAgentTasks} active AI agent task(s)`);
+    } catch {}
+    try {
+      const termSvc = host.getServiceContainer().get<TerminalService>(ServiceIds.Terminal);
+      activeTerminals = termSvc?.listSessions?.().length || 0;
+      if (activeTerminals > 0) reasons.push(`${activeTerminals} open terminal session(s)`);
+    } catch {}
+    return {
+      hasActiveWork: reasons.length > 0,
+      activeAgentTasks,
+      activeTerminals,
+      activeDebugSessions: 0,
+      reasons,
+    };
+  })
 );
 
 const wsServer = new WebSocketTerminalServer(

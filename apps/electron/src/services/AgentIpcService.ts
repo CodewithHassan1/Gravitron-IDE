@@ -110,6 +110,10 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     this.runtime.cancelAll?.();
     await this.capabilityBridge.dispose();
   }
+  public getActiveSessionCount(): number {
+    return this.runtime.getActiveSessionCount();
+  }
+
   public async health(): Promise<boolean> {
     return true;
   }

@@ -156,6 +156,22 @@ export class AgentRuntime {
     this.sessions.delete(agentId);
   }
 
+  public getActiveSessionCount(): number {
+    let count = 0;
+    for (const s of this.sessions.values()) {
+      const st = s.getSnapshot()?.state;
+      if (
+        st !== AgentProtocol.AgentState.Completed &&
+        st !== AgentProtocol.AgentState.Failed &&
+        st !== AgentProtocol.AgentState.Cancelled &&
+        st !== AgentProtocol.AgentState.Idle
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   public startAgent(
     workspaceId: string,
     conversationId: string,

@@ -8,6 +8,7 @@ const nodeBuiltins = [
 
 const external = [
   'electron',
+  'electron-updater',
   'node-pty',
   'chokidar',
   'ws',

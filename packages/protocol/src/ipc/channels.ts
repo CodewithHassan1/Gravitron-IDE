@@ -112,6 +112,16 @@ export const Channels = {
     CancelGoogleOAuthRequest: 'auth/cancelGoogleOAuthRequest',
     ExchangeHandoffTicketRequest: 'auth/exchangeHandoffTicketRequest',
   },
+  Update: {
+    GetStateRequest: 'update/getStateRequest',
+    CheckForUpdatesRequest: 'update/checkForUpdatesRequest',
+    DownloadUpdateRequest: 'update/downloadUpdateRequest',
+    CancelDownloadRequest: 'update/cancelDownloadRequest',
+    InstallAndRestartRequest: 'update/installAndRestartRequest',
+    DismissUpdateRequest: 'update/dismissUpdateRequest',
+    SetPreferencesRequest: 'update/setPreferencesRequest',
+    OnStateChanged: 'update/onStateChanged',
+  },
   Models: {
     GetCatalogSnapshotRequest: 'models/getCatalogSnapshotRequest',
     GetHardwareProfileRequest: 'models/getHardwareProfileRequest',

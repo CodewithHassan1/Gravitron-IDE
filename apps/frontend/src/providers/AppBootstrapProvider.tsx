@@ -5,6 +5,7 @@ import { bootstrapCore, bootstrapWorkbench } from '../runtime/IDEBootstrap';
 import { ShortcutManager } from '../services/keyboard/ShortcutManager';
 import { useAuthStore } from '../stores/auth';
 import { getAuthClient, getGatewayUrl } from '../utils/gateway';
+import { UpdateNotificationModal } from '../components/ide/UpdateNotificationModal';
 
 console.log('[BOOT TRACE] AppBootstrapProvider module loaded');
 
@@ -126,5 +127,10 @@ export function AppBootstrapProvider({ children }: { children: React.ReactNode }
     return null;
   }
 
-  return <>{children}</>;
+  return (
+    <>
+      {children}
+      <UpdateNotificationModal />
+    </>
+  );
 }

@@ -14,3 +14,4 @@ export * from './menu';
 export * from './agent';
 export * from './intelligence';
 export * from './models';
+export * from './update';

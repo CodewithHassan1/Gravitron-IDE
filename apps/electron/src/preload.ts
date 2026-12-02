@@ -1218,4 +1218,71 @@ contextBridge.exposeInMainWorld('agApi', {
       };
     },
   },
+  update: {
+    getState: async () => {
+      const response = await ipcRenderer.invoke(Channels.Update.GetStateRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: undefined,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    checkForUpdates: async (manual = true) => {
+      const response = await ipcRenderer.invoke(Channels.Update.CheckForUpdatesRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { manual },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    downloadUpdate: async () => {
+      const response = await ipcRenderer.invoke(Channels.Update.DownloadUpdateRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: undefined,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    cancelDownload: async () => {
+      const response = await ipcRenderer.invoke(Channels.Update.CancelDownloadRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: undefined,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    installAndRestart: async (force = false) => {
+      const response = await ipcRenderer.invoke(Channels.Update.InstallAndRestartRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { force },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    dismissUpdate: async (rememberVersion = true) => {
+      const response = await ipcRenderer.invoke(Channels.Update.DismissUpdateRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { rememberVersion },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    setPreferences: async (prefs: { autoCheckEnabled?: boolean; channel?: 'stable' | 'beta' }) => {
+      const response = await ipcRenderer.invoke(Channels.Update.SetPreferencesRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: prefs,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    onStateChanged: (callback: (state: any) => void) => {
+      const handler = (_event: any, payload: any) => callback(payload);
+      ipcRenderer.on(Channels.Update.OnStateChanged, handler);
+      return {
+        dispose: () => {
+          ipcRenderer.removeListener(Channels.Update.OnStateChanged, handler);
+        },
+      };
+    },
+  },
 });
