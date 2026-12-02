@@ -682,6 +682,7 @@ export class WorkspaceManagerImpl {
       WorkspaceSession.setLoading(true);
 
       try {
+        this.contentManager.attachListeners();
         this.activeWorkspaceId = metadata.id;
         this.activeWorkspaceMetadata = metadata;
         WorkspaceSession.setMetadata(metadata);
@@ -830,9 +831,10 @@ export class WorkspaceManagerImpl {
     // 4. Dispose Outline
     // Outline disposal is handled by OutlineService
 
-    // 5. Dispose Search
+    // 5. Dispose Search & Content Manager listeners
     this.searchEngine?.dispose();
     this.searchEngine = null;
+    this.contentManager.dispose();
 
     // 6. Dispose Editor Models
     // Editor models are handled by EditorModelService

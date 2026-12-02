@@ -469,9 +469,13 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
       const reader = res.body.getReader();
 
       try {
-        while (true) {
+        let reading = true;
+        while (reading) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            reading = false;
+            break;
+          }
           if (value) {
             out.write(Buffer.from(value));
             transferredBytes += value.byteLength;
@@ -495,7 +499,11 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
       fs.renameSync(tmpFile, targetFile);
       await this.handleDownloadedArtifact(targetFile, release.sha512);
     } catch (err: any) {
-      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup failure
+      }
       if (controller.signal.aborted) {
         this.updateState({ status: 'cancelled', progress: undefined });
       } else {
@@ -528,7 +536,11 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
 
     const expected = expectedSha512 || this.state.availableRelease?.sha512;
     if (!expected) {
-      try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup failure
+      }
       this.updateState({
         status: 'error',
         error: 'Missing SHA-512 digest in release metadata. Update rejected for security.',
@@ -540,7 +552,11 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
     const expectedBuf = Buffer.from(expected, 'base64');
     const actualBuf = Buffer.from(actualSha512, 'base64');
     if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
-      try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup failure
+      }
       this.updateState({
         status: 'error',
         error: 'Downloaded update failed SHA-512 integrity verification (corrupted or tampered file).',
@@ -554,7 +570,11 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
     const expectedPublisher = (process.env.GRAVITRON_EXPECTED_PUBLISHER || '').trim();
 
     if ((requireSig || expectedPublisher) && (!sig.signed || !sig.trustedPublisher)) {
-      try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup failure
+      }
       this.updateState({
         status: 'error',
         signatureVerification: sig,

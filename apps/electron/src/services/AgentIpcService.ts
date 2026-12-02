@@ -23,6 +23,7 @@ import {
   type ConnectProviderRequestPayload,
   type DisconnectProviderRequestPayload,
   type ProviderConnectionInfo,
+  type RefreshProviderModelsRequestPayload,
 } from '@ag/protocol';
 import { IpcContext } from '../ipc/IpcContext';
 import { WindowService } from './WindowService';
@@ -112,7 +113,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   public async initialize(): Promise<void> {
     this.credentialStore.ensureLoaded?.();
   }
-  public async start(): Promise<void> {}
+  public async start(): Promise<void> { }
   public async stop(): Promise<void> {
     this.providerOAuthService.cancelActiveFlow('Application shutting down.');
     this.runtime.cancelAll?.();
@@ -597,6 +598,40 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
         },
       },
       {
+        channel: Channels.Agent.RefreshProviderModelsRequest,
+        handler: async (payload: RefreshProviderModelsRequestPayload | undefined, ctx: IpcContext) => {
+          const targetProvider = payload?.providerType;
+          const refreshTargets = targetProvider
+            ? ([targetProvider] as const)
+            : (['gemini', 'openai', 'anthropic'] as const);
+          for (const pt of refreshTargets) {
+            if (pt === 'anthropic') continue;
+            const cred = this.credentialStore.getExecutionCredential(pt);
+            if (cred.kind === 'oauth_bearer' && cred.needsRefresh && cred.refreshToken) {
+              try {
+                if (pt === 'openai') {
+                  await this.providerOAuthService.refreshOpenAIChatGPTToken(cred.refreshToken);
+                } else if (pt === 'gemini') {
+                  await this.providerOAuthService.refreshGoogleOAuthToken(cred.refreshToken, {
+                    gatewayUrl: payload?.gatewayUrl,
+                    gatewayAccessToken: payload?.gatewayAccessToken,
+                  });
+                }
+              } catch {
+                // Status updated by refresh helper cleanly
+              }
+            }
+          }
+          const connections = await this.credentialStore.refreshProviderModels(targetProvider);
+          const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connections,
+          };
+          return response;
+        },
+      },
+      {
         channel: Channels.Agent.ConnectProviderRequest,
         handler: async (payload: ConnectProviderRequestPayload, ctx: IpcContext) => {
           const connection = await this.credentialStore.connectProvider(payload);
@@ -863,7 +898,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       const payload = agentEvent.payload as any;
       const errText =
         payload?.type === AgentProtocol.AgentEventType.StateChanged &&
-        payload?.state === AgentProtocol.AgentState.Failed
+          payload?.state === AgentProtocol.AgentState.Failed
           ? String(payload?.reason || '')
           : payload?.type === AgentProtocol.AgentEventType.StreamEvent && payload?.event?.type === 'error'
             ? String(payload?.event?.error?.message || payload?.event?.message || '')
@@ -938,7 +973,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       resolvedConfig.apiKey = activeEndpoint.apiKey;
       modelToUse = targetLocalModelId;
     } else {
-      if (!resolvedConfig.apiKey) {
+      if (!resolvedConfig.apiKey && !resolvedConfig.oauthAccessToken) {
         const cred = this.credentialStore.getExecutionCredential(resolvedProviderType);
         if (cred.kind === 'blocked') {
           throw new Error(
@@ -948,13 +983,32 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
         if (cred.kind === 'oauth_bearer') {
           credentialSource = 'subscription';
           let bearerToken = cred.token;
-          if (cred.needsRefresh && cred.refreshToken && resolvedProviderType === 'openai') {
-            const refreshed = await this.providerOAuthService.refreshOpenAIChatGPTToken(
-              cred.refreshToken
-            );
-            bearerToken = refreshed.accessToken;
+          if (cred.needsRefresh && cred.refreshToken) {
+            if (resolvedProviderType === 'openai') {
+              const refreshed = await this.providerOAuthService.refreshOpenAIChatGPTToken(
+                cred.refreshToken
+              );
+              bearerToken = refreshed.accessToken;
+            } else if (resolvedProviderType === 'gemini') {
+              const refreshed = await this.providerOAuthService.refreshGoogleOAuthToken(
+                cred.refreshToken,
+                {
+                  gatewayUrl: this.getGatewayUrl(),
+                  gatewayAccessToken: accessToken,
+                }
+              );
+              bearerToken = refreshed.accessToken;
+            }
           }
-          resolvedConfig.apiKey = bearerToken;
+          if (resolvedProviderType === 'gemini') {
+            resolvedConfig.oauthAccessToken = bearerToken;
+            resolvedConfig.authMode = cred.executionAuthMode || 'code_assist';
+            if (cred.projectId && !resolvedConfig.projectId) {
+              resolvedConfig.projectId = cred.projectId;
+            }
+          } else {
+            resolvedConfig.apiKey = bearerToken;
+          }
           if (cred.baseURL && !resolvedConfig.baseURL) {
             resolvedConfig.baseURL = cred.baseURL;
           }

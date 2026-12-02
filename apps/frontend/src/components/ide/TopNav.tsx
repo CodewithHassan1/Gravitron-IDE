@@ -15,6 +15,8 @@ import {
   User as UserIcon,
   ShieldCheck,
   AlertCircle,
+  CheckCircle2,
+  Download,
 } from 'lucide-react';
 import { useLayoutStore } from '../../stores/ide/layoutStore';
 import Link from 'next/link';
@@ -52,19 +54,43 @@ export function TopNav() {
   const entitlements = useModelStore((s) => s.entitlements);
   const entitlementsLoading = useModelStore((s) => s.entitlementsLoading);
   const entitlementsError = useModelStore((s) => s.entitlementsError);
+  const providerConnections = useModelStore((s) => s.providerConnections);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const notificationsRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!accountMenuOpen) return;
+    const agUpdate = (window as any)?.agApi?.update;
+    if (agUpdate?.getState) {
+      void agUpdate
+        .getState()
+        .then((snap: any) => {
+          if (snap?.status === 'available' || snap?.status === 'ready') {
+            setUpdateAvailableVersion(snap.availableRelease?.version || 'Update ready');
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen && !notificationsOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setAccountMenuOpen(false);
       }
+      if (notificationsRef.current && !notificationsRef.current.contains(e.target as Node)) {
+        setNotificationsOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAccountMenuOpen(false);
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+        setNotificationsOpen(false);
+      }
     };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -72,7 +98,70 @@ export function TopNav() {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [accountMenuOpen]);
+  }, [accountMenuOpen, notificationsOpen]);
+
+  const notifications = React.useMemo(() => {
+    const items: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      tone: 'info' | 'warning' | 'success';
+      actionLabel?: string;
+      onAction?: () => void;
+    }> = [];
+
+    if (updateAvailableVersion) {
+      items.push({
+        id: 'app-update',
+        title: `Update available (${updateAvailableVersion})`,
+        detail: 'A newer version of Gravitron IDE is ready in Application Settings.',
+        tone: 'info',
+        actionLabel: 'Open Settings',
+        onAction: () => {
+          setNotificationsOpen(false);
+          router.push('/dashboard/settings');
+        },
+      });
+    }
+
+    for (const conn of providerConnections) {
+      if (
+        conn.status === 'auth_expired' ||
+        conn.status === 'invalid_credentials' ||
+        conn.status === 'usage_limit_reached'
+      ) {
+        items.push({
+          id: `provider-${conn.providerType}`,
+          title: `${conn.displayName}: ${conn.status.replace(/_/g, ' ')}`,
+          detail: conn.error || conn.recoveryHint || 'Check AI Provider Connections.',
+          tone: 'warning',
+          actionLabel: 'Manage Providers',
+          onAction: () => {
+            setNotificationsOpen(false);
+            setSecondarySidebarOpen(true);
+            setActiveSecondaryActivity('ai-chat');
+          },
+        });
+      }
+    }
+
+    if (providerConnections.length > 0 && providerConnections.every((c) => c.status !== 'connected')) {
+      items.push({
+        id: 'no-ai-provider',
+        title: 'Connect an AI Account or Local Model',
+        detail: 'Sign in with Google AI (free tier) or connect OpenAI/Anthropic to run agent tasks.',
+        tone: 'info',
+        actionLabel: 'Connect Provider',
+        onAction: () => {
+          setNotificationsOpen(false);
+          setSecondarySidebarOpen(true);
+          setActiveSecondaryActivity('ai-chat');
+        },
+      });
+    }
+
+    return items;
+  }, [providerConnections, router, setActiveSecondaryActivity, setSecondarySidebarOpen, updateAvailableVersion]);
 
   const isAuthenticated = authStatus === 'AUTHENTICATED' && Boolean(user);
   const accountName = isAuthenticated
@@ -175,13 +264,75 @@ export function TopNav() {
 
         <div className="h-4 w-px bg-border/60 mx-1" />
 
-        <button
-          type="button"
-          title="Notifications"
-          className="text-muted-foreground hover:text-foreground transition-colors p-1.5 rounded hover:bg-muted/50"
-        >
-          <Bell className="w-4 h-4" />
-        </button>
+        <div className="relative" ref={notificationsRef}>
+          <button
+            type="button"
+            title="Notifications"
+            aria-label="Notifications"
+            aria-expanded={notificationsOpen}
+            onClick={() => setNotificationsOpen((o) => !o)}
+            className="relative text-muted-foreground hover:text-foreground transition-colors p-1.5 rounded hover:bg-muted/50"
+          >
+            <Bell className="w-4 h-4" />
+            {notifications.length > 0 && (
+              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400" />
+            )}
+          </button>
+
+          {notificationsOpen && (
+            <div
+              role="menu"
+              data-testid="topbar-notifications-menu"
+              className="absolute right-0 mt-1.5 w-80 rounded-xl border border-border bg-card shadow-2xl p-2 z-50 text-xs space-y-1.5"
+            >
+              <div className="px-2 py-1 border-b border-border/70 flex items-center justify-between">
+                <span className="font-semibold text-foreground">Notifications</span>
+                <span className="text-[10px] text-muted-foreground">
+                  {notifications.length > 0 ? `${notifications.length} active` : 'All clear'}
+                </span>
+              </div>
+
+              {notifications.length === 0 ? (
+                <div className="px-2 py-4 text-center text-muted-foreground flex flex-col items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <span>All systems nominal. Connected AI accounts and runtime are ready.</span>
+                </div>
+              ) : (
+                <div className="space-y-1 max-h-72 overflow-y-auto">
+                  {notifications.map((n) => (
+                    <div
+                      key={n.id}
+                      className="p-2 rounded-lg bg-background/80 border border-border/60 space-y-1"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        {n.tone === 'warning' ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-foreground">{n.title}</div>
+                          <div className="text-[11px] text-muted-foreground line-clamp-2">
+                            {n.detail}
+                          </div>
+                        </div>
+                      </div>
+                      {n.actionLabel && n.onAction && (
+                        <button
+                          type="button"
+                          onClick={n.onAction}
+                          className="text-[11px] font-medium text-primary hover:underline pl-5"
+                        >
+                          {n.actionLabel}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <Link
           href="/dashboard/settings"

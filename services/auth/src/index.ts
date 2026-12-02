@@ -10,12 +10,14 @@ import { SessionManager } from '@ag/cache';
 import { createLocalJWKSet, importSPKI, jwtVerify } from 'jose';
 import Redis from 'ioredis';
 import crypto from 'crypto';
-import { OIDCClient } from './services/oidc';
+import { OIDCClient, GoogleAiOAuthClient } from './services/oidc';
+import { registerGoogleAiOAuthRoutes } from './services/googleAiOAuthRoutes';
 
 const config = validateConfig(process.env);
 const logger = new AGLogger('auth-service', '1.0.0');
 const redis = new Redis(config.REDIS_URL);
 const googleOidc = new OIDCClient();
+const googleAiOAuth = new GoogleAiOAuthClient();
 const authIssuer = process.env.AUTH_ISSUER || 'https://auth.ag-ide.local';
 const authAudience = process.env.AUTH_AUDIENCE || 'ag-ide-platform';
 
@@ -104,18 +106,18 @@ fastify.get('/api/v1/auth/entitlements', async (request, reply) => {
 
   const quota = effectiveOrgId
     ? await db
-        .selectFrom('quotas')
-        .where('organization_id', '=', effectiveOrgId)
-        .selectAll()
-        .executeTakeFirst()
+      .selectFrom('quotas')
+      .where('organization_id', '=', effectiveOrgId)
+      .selectAll()
+      .executeTakeFirst()
     : undefined;
 
   const billing = effectiveOrgId
     ? await db
-        .selectFrom('billing_metadata')
-        .where('organization_id', '=', effectiveOrgId)
-        .selectAll()
-        .executeTakeFirst()
+      .selectFrom('billing_metadata')
+      .where('organization_id', '=', effectiveOrgId)
+      .selectAll()
+      .executeTakeFirst()
     : undefined;
 
   return {
@@ -217,8 +219,8 @@ async function issueSessionTokensForUser(user: {
     current_jti: refreshHash,
     expires_at: Date.now() + 7 * 24 * 60 * 60 * 1000,
   });
-  await redis.sadd(`user:sessions:${user.id}`, sessionId).catch(() => {});
-  await redis.expire(`user:sessions:${user.id}`, 7 * 24 * 60 * 60).catch(() => {});
+  await redis.sadd(`user:sessions:${user.id}`, sessionId).catch(() => { });
+  await redis.expire(`user:sessions:${user.id}`, 7 * 24 * 60 * 60).catch(() => { });
 
   return {
     accessToken,
@@ -287,7 +289,9 @@ fastify.get('/api/v1/auth/google/desktop-callback', async (request, reply) => {
   if (!query.state) {
     return reply.status(400).type('text/plain').send('Missing OAuth state parameter.');
   }
-  const rawState = await redis.get(`oauth:google:state:${query.state}`);
+  const rawState =
+    (await redis.get(`oauth:google:state:${query.state}`)) ||
+    (await redis.get(`oauth:google:ai:state:${query.state}`));
   if (!rawState) {
     return reply.status(400).type('text/plain').send('Invalid or expired OAuth state.');
   }
@@ -486,6 +490,32 @@ fastify.post('/api/v1/auth/google/link', async (request, reply) => {
   }
 });
 
+const googleAiRedis = {
+  get: (key: string): Promise<string | null> => redis.get(key),
+
+  set: (
+    key: string,
+    value: string,
+    mode?: 'EX',
+    ttlSeconds?: number
+  ): Promise<'OK' | null> => {
+    if (mode === 'EX' && ttlSeconds !== undefined) {
+      return redis.set(key, value, 'EX', ttlSeconds);
+    }
+
+    return redis.set(key, value);
+  },
+
+  del: (key: string): Promise<number> => redis.del(key),
+};
+
+registerGoogleAiOAuthRoutes(fastify, {
+  googleAiOAuth,
+  redis: googleAiRedis,
+  extractAuthenticatedUser,
+});
+
+
 fastify.get('/api/v1/auth/profile', async (request, reply) => {
   const identity = await extractAuthenticatedUser(request);
   if (!identity) {
@@ -577,9 +607,9 @@ fastify.post('/api/v1/auth/reset-password/complete', async (request, reply) => {
   // Invalidate all existing sessions for this user after password reset
   const sessionIds = await redis.smembers(`user:sessions:${userId}`).catch(() => []);
   for (const sid of sessionIds) {
-    await SessionManager.revokeSession(sid).catch(() => {});
+    await SessionManager.revokeSession(sid).catch(() => { });
   }
-  await redis.del(`user:sessions:${userId}`).catch(() => {});
+  await redis.del(`user:sessions:${userId}`).catch(() => { });
 
   // Mint a separate, short-lived (120s), single-use, random handoff ticket
   const handoffTicket = crypto.randomBytes(32).toString('base64url');

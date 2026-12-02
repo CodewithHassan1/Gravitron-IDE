@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import madge from 'madge';
 import path from 'path';
 
@@ -12,21 +12,24 @@ import path from 'path';
  */
 describe('Dependency Rules', () => {
   const srcPath = path.resolve(__dirname, '../../src');
+  let graph: Awaited<ReturnType<typeof madge>>;
 
-  it('The dependency graph must contain zero cycles', async () => {
-    const res = await madge(srcPath, { fileExtensions: ['ts', 'tsx'] });
-    const circular = res.circular();
+  beforeAll(async () => {
+    graph = await madge(srcPath, { fileExtensions: ['ts', 'tsx'] });
+  }, 90000);
+
+  it('The dependency graph must contain zero cycles', () => {
+    const circular = graph.circular();
 
     if (circular.length > 0) {
       console.error('Circular dependencies found:', circular);
     }
 
     expect(circular).toHaveLength(0);
-  }, 30000);
+  });
 
-  it('Layer Direction Enforcement: Domain engines cannot import UI, and Persistence isolation', async () => {
-    const res = await madge(srcPath, { fileExtensions: ['ts', 'tsx'] });
-    const dependencies = res.obj();
+  it('Layer Direction Enforcement: Domain engines cannot import UI, and Persistence isolation', () => {
+    const dependencies = graph.obj();
     const violations: string[] = [];
 
     Object.entries(dependencies).forEach(([module, deps]) => {
@@ -73,5 +76,5 @@ describe('Dependency Rules', () => {
     }
 
     expect(violations).toHaveLength(0);
-  }, 30000);
+  });
 });

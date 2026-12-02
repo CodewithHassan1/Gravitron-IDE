@@ -454,4 +454,161 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
       oidcServer.close();
     }
   });
+
+  it('connects free-tier Google Code Assist + live models via Gateway OAuth broker without clientId or projectId, and refreshes tokens', async () => {
+    const crypto = await import('crypto');
+    let lastState = '';
+    let gatewayRefreshCount = 0;
+
+    let brokerBaseUrl = '';
+    const brokerServer = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', brokerBaseUrl);
+
+      if (reqUrl.pathname === '/api/v1/auth/google/ai/config') {
+        expect(req.headers.authorization).toBe('Bearer gravitron-jwt-1');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            configured: true,
+            clientId: 'server-google-client',
+            scopes: ['openid', 'email', 'profile', 'https://www.googleapis.com/auth/cloud-platform'],
+            usesServerBroker: true,
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/api/v1/auth/google/ai/start') {
+        expect(req.headers.authorization).toBe('Bearer gravitron-jwt-1');
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        lastState = crypto.randomBytes(12).toString('hex');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            state: lastState,
+            redirectUri: body.desktopCallbackUrl,
+            authUrl: `${brokerBaseUrl}/mock-google-consent?redirect_uri=${encodeURIComponent(
+              body.desktopCallbackUrl
+            )}&state=${encodeURIComponent(lastState)}`,
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/api/v1/auth/google/ai/exchange') {
+        expect(req.headers.authorization).toBe('Bearer gravitron-jwt-1');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            accessToken: 'google-broker-access-1',
+            refreshToken: 'google-broker-refresh-1',
+            expiresIn: 3600,
+            email: 'freeuser@gmail.com',
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/api/v1/auth/google/ai/refresh') {
+        expect(req.headers.authorization).toBe('Bearer gravitron-jwt-1');
+        gatewayRefreshCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            accessToken: 'google-broker-access-2',
+            refreshToken: 'google-broker-refresh-1',
+            expiresIn: 3600,
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1internal:loadCodeAssist') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ allowedTiers: [{ id: 'free-tier', isDefault: true }] }));
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1internal:onboardUser') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            done: true,
+            response: { cloudaicompanionProject: { id: 'auto-companion-proj-7' } },
+          })
+        );
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1beta/models') {
+        expect(req.headers.authorization).toBe('Bearer google-broker-access-1');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            ],
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => brokerServer.listen(0, '127.0.0.1', resolve));
+    const brokerAddr = brokerServer.address() as any;
+    brokerBaseUrl = `http://127.0.0.1:${brokerAddr.port}`;
+
+    const tmpBrokerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-broker-oauth-'));
+    try {
+      const store = new SecureCredentialStore(path.join(tmpBrokerDir, 'creds.json'));
+      const oauthService = new ProviderAccountOAuthService(store);
+
+      const conn = await oauthService.connectGoogleAI({
+        providerType: 'gemini',
+        gatewayUrl: brokerBaseUrl,
+        gatewayAccessToken: 'gravitron-jwt-1',
+        apiBaseUrl: brokerBaseUrl,
+        modelsBaseUrl: brokerBaseUrl,
+        openExternal: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          const redirectUri = authUrl.searchParams.get('redirect_uri')!;
+          const state = authUrl.searchParams.get('state')!;
+          await fetch(`${redirectUri}?code=broker-code-1&state=${encodeURIComponent(state)}`);
+        },
+      });
+
+      expect(conn.status).toBe('connected');
+      expect(conn.authMethod).toBe('google_ai_oauth');
+      expect(conn.accessLayer).toBe('official_third_party_subscription');
+      expect(conn.accountIdentity).toBe('freeuser@gmail.com');
+      expect(conn.projectId).toBe('auto-companion-proj-7');
+      expect(conn.subscription?.tierId).toBe('gemini_code_assist_free');
+      expect(conn.subscription?.thirdPartyExecutionPermitted).toBe(true);
+      expect(conn.availableModels).toEqual(['gemini-2.5-flash', 'gemini-2.5-pro']);
+
+      const cred = store.getExecutionCredential('gemini');
+      expect(cred.kind).toBe('oauth_bearer');
+      if (cred.kind === 'oauth_bearer') {
+        expect(cred.token).toBe('google-broker-access-1');
+        expect(cred.executionAuthMode).toBe('code_assist');
+        expect(cred.projectId).toBe('auto-companion-proj-7');
+      }
+
+      const refreshed = await oauthService.refreshGoogleOAuthToken('google-broker-refresh-1', {
+        gatewayUrl: brokerBaseUrl,
+        gatewayAccessToken: 'gravitron-jwt-1',
+      });
+      expect(gatewayRefreshCount).toBe(1);
+      expect(refreshed.accessToken).toBe('google-broker-access-2');
+    } finally {
+      brokerServer.close();
+      fs.rmSync(tmpBrokerDir, { recursive: true, force: true });
+    }
+  });
 });

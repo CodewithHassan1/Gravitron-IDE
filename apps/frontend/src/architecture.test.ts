@@ -1,30 +1,29 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import madge from 'madge';
 import path from 'path';
 
 describe('Architecture Validation', () => {
   const srcPath = path.resolve(__dirname, './');
+  let graph: Awaited<ReturnType<typeof madge>>;
 
-  it('should have zero circular dependencies', async () => {
-    const res = await madge(srcPath, {
+  beforeAll(async () => {
+    graph = await madge(srcPath, {
       fileExtensions: ['ts', 'tsx'],
     });
+  }, 90000);
 
-    const circular = res.circular();
+  it('should have zero circular dependencies', () => {
+    const circular = graph.circular();
 
     if (circular.length > 0) {
       console.error('Circular dependencies found:', circular);
     }
 
     expect(circular).toHaveLength(0);
-  }, 30000);
+  });
 
-  it('domain layer should not import ui layer', async () => {
-    const res = await madge(srcPath, {
-      fileExtensions: ['ts', 'tsx'],
-    });
-
-    const dependencies = res.obj();
+  it('domain layer should not import ui layer', () => {
+    const dependencies = graph.obj();
     const violations: string[] = [];
 
     // The 'services/workspace' (Domain Engine) must not import anything from 'components/' or 'ui/'
@@ -42,5 +41,5 @@ describe('Architecture Validation', () => {
       console.error('Layer violations found (Domain -> UI):', violations);
     }
     expect(violations).toHaveLength(0);
-  }, 30000);
+  });
 });

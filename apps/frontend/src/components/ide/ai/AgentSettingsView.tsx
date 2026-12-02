@@ -101,8 +101,11 @@ export function AgentSettingsView({
   const [togglingSpecialist, setTogglingSpecialist] = useState<string | null>(null);
 
   const agentManager = useMemo(() => new AgentManager(), []);
+  const accessToken = useAuthStore((s) => s.accessToken);
   const providerConnections = useModelStore((s) => s.providerConnections);
+  const providerConnectionsLoading = useModelStore((s) => s.providerConnectionsLoading);
   const refreshProviderConnections = useModelStore((s) => s.refreshProviderConnections);
+  const refreshProviderModels = useModelStore((s) => s.refreshProviderModels);
   const connectProvider = useModelStore((s) => s.connectProvider);
   const connectProviderOAuth = useModelStore((s) => s.connectProviderOAuth);
   const cancelProviderOAuth = useModelStore((s) => s.cancelProviderOAuth);
@@ -115,9 +118,13 @@ export function AgentSettingsView({
 
   useEffect(() => {
     if (agentManager.isAvailable()) {
-      void refreshProviderConnections();
+      void refreshProviderConnections().then((conns) => {
+        if ((conns || []).some((c) => c.status === 'connected')) {
+          void refreshProviderModels();
+        }
+      });
     }
-  }, [agentManager, refreshProviderConnections]);
+  }, [agentManager, refreshProviderConnections, refreshProviderModels]);
 
   useEffect(() => {
     setSection(initialSection);
@@ -671,6 +678,7 @@ export function AgentSettingsView({
                 const res = await connectProviderOAuth({
                   providerType: activeCloudProvider,
                   authMethod,
+                  gatewayAccessToken: accessToken || undefined,
                   projectId:
                     authMethod === 'google_cloud_adc'
                       ? codeAssistProjectInput.trim() || undefined
@@ -680,9 +688,12 @@ export function AgentSettingsView({
                 setProviderConfig(cfg);
                 onProviderConfigChanged?.(cfg);
                 if (res?.status === 'connected') {
+                  if (res.availableModels?.length > 0) {
+                    setSelectedModel(res.availableModels[0]);
+                  }
                   setFeedback({
                     type: 'success',
-                    text: `Connected ${res.displayName} via ${res.subscription?.tierDisplayName || authMethod} (${res.availableModels.length} models).`,
+                    text: `Connected ${res.displayName} via ${res.subscription?.tierDisplayName || authMethod} (${res.availableModels.length} authorized model${res.availableModels.length === 1 ? '' : 's'} ready).`,
                   });
                 } else if (res) {
                   setFeedback({
@@ -738,8 +749,20 @@ export function AgentSettingsView({
                         ) : (
                           <Crown className="w-3.5 h-3.5" />
                         )}
-                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google AI Account'}</span>
+                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google Account (Free / Workspace)'}</span>
                       </button>
+
+                      {activeConn?.status === 'connected' && (
+                        <button
+                          type="button"
+                          disabled={providerConnectionsLoading || loading || !ipcAvailable}
+                          onClick={() => void refreshProviderModels('gemini')}
+                          className="px-3 py-2 border border-border bg-background hover:bg-muted text-foreground text-xs font-medium rounded-md inline-flex items-center space-x-1.5 disabled:opacity-50 transition-colors"
+                        >
+                          <RefreshCw className={cn('w-3.5 h-3.5', providerConnectionsLoading && 'animate-spin')} />
+                          <span>Refresh Models</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"

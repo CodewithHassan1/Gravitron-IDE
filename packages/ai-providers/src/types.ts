@@ -80,6 +80,9 @@ export interface AIProvider {
 
 export interface ProviderConfig {
   apiKey?: string;
+  authMode?: 'api_key' | 'oauth_bearer' | 'code_assist';
+  oauthAccessToken?: string;
+  projectId?: string;
   baseURL?: string;
   organization?: string;
   timeoutMs?: number;

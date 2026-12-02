@@ -14,6 +14,36 @@ export interface CloudModelCatalogEntry {
 
 export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
   {
+    id: 'gemini-2.5-flash-lite',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Flash Lite',
+    description: 'Lightweight, fast Gemini 2.5 model for quick queries and edits.',
+    requiredPlan: 'FREE',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-2.5-flash',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Flash',
+    description: 'Recommended Gemini 2.5 coding and tool-calling model with 1M context.',
+    requiredPlan: 'FREE',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-2.5-pro',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Pro',
+    description: 'High-capability Gemini 2.5 reasoning and complex repository refactoring model.',
+    requiredPlan: 'PRO',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
     id: 'gemini-3.5-flash-lite',
     providerType: 'gemini',
     name: 'Gemini 3.5 Flash Lite',

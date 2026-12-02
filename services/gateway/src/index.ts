@@ -149,6 +149,7 @@ const PUBLIC_AUTH_ROUTES = [
   '/api/v1/auth/google/start',
   '/api/v1/auth/google/callback',
   '/api/v1/auth/google/desktop-callback',
+  '/api/v1/auth/google/ai/desktop-callback',
   '/api/v1/auth/.well-known/jwks.json',
   '/auth.v1.AuthService/Register',
   '/auth.v1.AuthService/Login',

@@ -61,11 +61,30 @@ function cleanSchemaForGemini(schema: Record<string, any>): Record<string, any> 
 }
 
 export class GeminiProvider implements AIProvider {
-  private client: GoogleGenAI;
+  private client: GoogleGenAI | null = null;
+  private readonly authMode: 'api_key' | 'oauth_bearer' | 'code_assist';
+  private readonly oauthAccessToken?: string;
+  private readonly projectId?: string;
 
   constructor(private config: ProviderConfig) {
-    const apiKey = config.apiKey || process.env.GEMINI_API_KEY;
+    const oauthToken = config.oauthAccessToken?.trim();
+    this.authMode = config.authMode || (oauthToken ? 'oauth_bearer' : 'api_key');
 
+    if (this.authMode === 'oauth_bearer' || this.authMode === 'code_assist') {
+      if (!oauthToken) {
+        throw new ProviderError(
+          'Gemini OAuth access token is missing',
+          ProviderErrorType.Authentication,
+          'gemini',
+          false
+        );
+      }
+      this.oauthAccessToken = oauthToken;
+      this.projectId = config.projectId?.trim() || undefined;
+      return;
+    }
+
+    const apiKey = config.apiKey || process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new ProviderError(
         'Gemini API key is missing',
@@ -77,6 +96,245 @@ export class GeminiProvider implements AIProvider {
     this.client = new GoogleGenAI({
       apiKey,
     });
+  }
+
+  private normalizeModelName(model?: string): string {
+    const raw = (model || this.config.model || 'gemini-2.5-flash').trim();
+    return raw.startsWith('models/') ? raw.slice('models/'.length) : raw;
+  }
+
+  private getOAuthHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${this.oauthAccessToken}`,
+    };
+    if (this.projectId && this.authMode === 'oauth_bearer') {
+      headers['x-goog-user-project'] = this.projectId;
+    }
+    return headers;
+  }
+
+  private buildOAuthEndpoint(model: string, stream: boolean): string {
+    if (this.authMode === 'code_assist') {
+      const base = (this.config.baseURL || 'https://cloudcode-pa.googleapis.com').replace(/\/+$/, '');
+      return `${base}/v1internal:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+    }
+    const rawBase = (this.config.baseURL || 'https://generativelanguage.googleapis.com')
+      .replace(/\/+$/, '')
+      .replace(/\/v1beta$/, '');
+    return `${rawBase}/v1beta/models/${encodeURIComponent(model)}:${
+      stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
+    }`;
+  }
+
+  private buildRestPayload(
+    req: CompletionRequest,
+    model: string,
+    contents: any[],
+    tools: any[] | undefined,
+    systemInstruction?: string
+  ): Record<string, any> {
+    const generationConfig: Record<string, any> = {};
+    if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
+    if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
+
+    const innerRequest: Record<string, any> = {
+      contents,
+      ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+      ...(tools ? { tools } : {}),
+    };
+    if (systemInstruction) {
+      innerRequest.systemInstruction =
+        this.authMode === 'code_assist'
+          ? { role: 'user', parts: [{ text: systemInstruction }] }
+          : { parts: [{ text: systemInstruction }] };
+    }
+
+    if (this.authMode === 'code_assist') {
+      const promptId =
+        typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      return {
+        model,
+        ...(this.projectId ? { project: this.projectId } : {}),
+        user_prompt_id: promptId,
+        request: innerRequest,
+      };
+    }
+
+    return innerRequest;
+  }
+
+  private async throwHttpError(res: Response): Promise<never> {
+    const rawBody = await res.text().catch(() => '');
+    const readable = this.extractReadableMessage(rawBody) || `HTTP ${res.status} ${res.statusText}`;
+    const err = new Error(readable) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  private parseCompletionPayload(rawResponse: any, requestedModel: string): CompletionResponse {
+    const response = rawResponse?.response ?? rawResponse ?? {};
+    let textContent = '';
+    const toolCalls: ToolCall[] = [];
+
+    if (response.candidates && response.candidates.length > 0) {
+      const parts = response.candidates[0].content?.parts || [];
+      for (const part of parts) {
+        if (part.text) {
+          textContent += part.text;
+        }
+        if (part.functionCall) {
+          const rawId = (part.functionCall as any).id;
+          const id = rawId || `tc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+          toolCalls.push({
+            id,
+            name: part.functionCall.name || 'unknown',
+            arguments: part.functionCall.args,
+            thoughtSignature: (part as any).thoughtSignature,
+          });
+        }
+      }
+    }
+
+    let finishReason: CompletionResponse['finishReason'] = 'stop';
+    const gFinish = response.candidates?.[0]?.finishReason;
+    if (gFinish === 'MAX_TOKENS') finishReason = 'length';
+    else if (toolCalls.length > 0) finishReason = 'tool_calls';
+
+    const usage = response.usageMetadata;
+    const promptTokens = usage?.promptTokenCount || 0;
+    const completionTokens = usage?.candidatesTokenCount || 0;
+
+    return {
+      content: textContent,
+      model: requestedModel,
+      usage: {
+        promptTokens,
+        completionTokens,
+        totalTokens: usage?.totalTokenCount || promptTokens + completionTokens,
+      },
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      finishReason,
+    };
+  }
+
+  private extractChunkEvents(rawChunk: any): AIStreamEvent[] {
+    const chunk = rawChunk?.response ?? rawChunk;
+    if (!chunk) return [];
+
+    const events: AIStreamEvent[] = [];
+    let hasToolCall = false;
+
+    if (chunk.candidates && chunk.candidates.length > 0) {
+      const parts = chunk.candidates[0].content?.parts || [];
+      for (const part of parts) {
+        if (part.text) {
+          events.push({
+            type: AIStreamEventType.TextDelta,
+            content: part.text,
+          });
+        }
+        if (part.functionCall) {
+          hasToolCall = true;
+          const rawId = (part.functionCall as any).id;
+          const id = rawId || `tc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+          events.push({
+            type: AIStreamEventType.ToolCallStart,
+            toolCall: {
+              id,
+              name: part.functionCall.name || 'unknown',
+            },
+          });
+          events.push({
+            type: AIStreamEventType.ToolCallDelta,
+            toolCall: {
+              id,
+              rawArguments: JSON.stringify(part.functionCall.args),
+            },
+          });
+          events.push({
+            type: AIStreamEventType.ToolCallComplete,
+            toolCall: {
+              id,
+              name: part.functionCall.name || 'unknown',
+              arguments: part.functionCall.args || {},
+              thoughtSignature: (part as any).thoughtSignature,
+            },
+          });
+        }
+      }
+
+      const gFinish = chunk.candidates[0].finishReason;
+      if (gFinish) {
+        let finishReason: CompletionResponse['finishReason'] = 'stop';
+        if (gFinish === 'MAX_TOKENS') finishReason = 'length';
+        else if (hasToolCall) finishReason = 'tool_calls';
+
+        events.push({
+          type: AIStreamEventType.Finish,
+          finishReason,
+        });
+      }
+    }
+
+    if (chunk.usageMetadata) {
+      const promptTokens = chunk.usageMetadata.promptTokenCount || 0;
+      const completionTokens = chunk.usageMetadata.candidatesTokenCount || 0;
+      events.push({
+        type: AIStreamEventType.Usage,
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: chunk.usageMetadata.totalTokenCount || promptTokens + completionTokens,
+        },
+      });
+    }
+
+    return events;
+  }
+
+  private async *iterateSseStream(
+    body: ReadableStream<Uint8Array> | null,
+    signal?: AbortSignal
+  ): AsyncIterable<any> {
+    if (!body) return;
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new ProviderError('Stream cancelled', ProviderErrorType.Cancelled, 'gemini', false);
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          yield JSON.parse(payload);
+        }
+      }
+
+      buffer += decoder.decode();
+      for (const line of buffer.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        yield JSON.parse(payload);
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   private extractReadableMessage(raw: string): string {
@@ -357,8 +615,25 @@ export class GeminiProvider implements AIProvider {
       const contents = this.mapMessages(req.messages);
       const tools = this.mapTools(req.tools);
 
-      const targetModel = req.model || this.config.model || 'gemini-3.5-flash';
-      const response = await this.client.models.generateContent({
+      const targetModel = this.normalizeModelName(req.model);
+
+      if (this.authMode !== 'api_key') {
+        const res = await fetch(this.buildOAuthEndpoint(targetModel, false), {
+          method: 'POST',
+          headers: this.getOAuthHeaders(),
+          body: JSON.stringify(
+            this.buildRestPayload(req, targetModel, contents, tools, systemInstruction)
+          ),
+          signal: effectiveSignal,
+        });
+        if (!res.ok) {
+          await this.throwHttpError(res);
+        }
+        const json = await res.json();
+        return this.parseCompletionPayload(json, req.model || targetModel);
+      }
+
+      const response = await this.client!.models.generateContent({
         model: targetModel,
         contents,
         config: {
@@ -370,59 +645,47 @@ export class GeminiProvider implements AIProvider {
         },
       });
 
-      let textContent = '';
-      const toolCalls: ToolCall[] = [];
-
-      if (response.candidates && response.candidates.length > 0) {
-        const parts = response.candidates[0].content?.parts || [];
-        for (const part of parts) {
-          if (part.text) {
-            textContent += part.text;
-          }
-          if (part.functionCall) {
-            const rawId = (part.functionCall as any).id;
-            const id = rawId || `tc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-            toolCalls.push({
-              id,
-              name: part.functionCall.name || 'unknown',
-              arguments: part.functionCall.args,
-              thoughtSignature: (part as any).thoughtSignature,
-            });
-          }
-        }
-      }
-
-      let finishReason: CompletionResponse['finishReason'] = 'stop';
-      const gFinish = response.candidates?.[0]?.finishReason;
-      if (gFinish === 'MAX_TOKENS') finishReason = 'length';
-      else if (toolCalls.length > 0) finishReason = 'tool_calls';
-
-      const usage = response.usageMetadata;
-
-      return {
-        content: textContent,
-        model: req.model,
-        usage: {
-          promptTokens: usage?.promptTokenCount || 0,
-          completionTokens: usage?.candidatesTokenCount || 0,
-          totalTokens: usage?.totalTokenCount || 0,
-        },
-        toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
-        finishReason,
-      };
+      return this.parseCompletionPayload(response, req.model || targetModel);
     }, signal);
   }
 
   async *streamChat(req: CompletionRequest, signal?: AbortSignal): AsyncIterable<AIStreamEvent> {
-    const streamPromise = this.executeWithRetry(async (effectiveSignal) => {
-      const systemMsg = req.messages.find((m) => m.role === 'system');
-      const systemInstruction = systemMsg?.content;
+    const systemMsg = req.messages.find((m) => m.role === 'system');
+    const systemInstruction = systemMsg?.content;
+    const contents = this.mapMessages(req.messages);
+    const tools = this.mapTools(req.tools);
+    const targetModel = this.normalizeModelName(req.model);
 
-      const contents = this.mapMessages(req.messages);
-      const tools = this.mapTools(req.tools);
+    if (this.authMode !== 'api_key') {
+      const response = await this.executeWithRetry(async (effectiveSignal) => {
+        const res = await fetch(this.buildOAuthEndpoint(targetModel, true), {
+          method: 'POST',
+          headers: this.getOAuthHeaders(),
+          body: JSON.stringify(
+            this.buildRestPayload(req, targetModel, contents, tools, systemInstruction)
+          ),
+          signal: effectiveSignal,
+        });
+        if (!res.ok) {
+          await this.throwHttpError(res);
+        }
+        return res;
+      }, signal);
 
-      const targetModel = req.model || this.config.model || 'gemini-3.5-flash';
-      return await this.client.models.generateContentStream({
+      try {
+        for await (const chunk of this.iterateSseStream(response.body, signal)) {
+          for (const event of this.extractChunkEvents(chunk)) {
+            yield event;
+          }
+        }
+      } catch (err) {
+        throw this.mapError(err);
+      }
+      return;
+    }
+
+    const stream = await this.executeWithRetry(async (effectiveSignal) => {
+      return await this.client!.models.generateContentStream({
         model: targetModel,
         contents,
         config: {
@@ -434,79 +697,14 @@ export class GeminiProvider implements AIProvider {
         },
       });
     }, signal);
-
-    const stream = await streamPromise;
 
     try {
       for await (const chunk of stream) {
         if (signal?.aborted) {
           throw new ProviderError('Stream cancelled', ProviderErrorType.Cancelled, 'gemini', false);
         }
-
-        let hasToolCall = false;
-
-        if (chunk.candidates && chunk.candidates.length > 0) {
-          const parts = chunk.candidates[0].content?.parts || [];
-          for (const part of parts) {
-            if (part.text) {
-              yield {
-                type: AIStreamEventType.TextDelta,
-                content: part.text,
-              };
-            }
-            if (part.functionCall) {
-              hasToolCall = true;
-              const rawId = (part.functionCall as any).id;
-              const id = rawId || `tc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-              yield {
-                type: AIStreamEventType.ToolCallStart,
-                toolCall: {
-                  id,
-                  name: part.functionCall.name || 'unknown',
-                },
-              };
-              yield {
-                type: AIStreamEventType.ToolCallDelta,
-                toolCall: {
-                  id,
-                  rawArguments: JSON.stringify(part.functionCall.args),
-                },
-              };
-              // Crucial for ReAct agent loop: Emit complete tool call with arguments and thoughtSignature
-              yield {
-                type: AIStreamEventType.ToolCallComplete,
-                toolCall: {
-                  id,
-                  name: part.functionCall.name || 'unknown',
-                  arguments: part.functionCall.args || {},
-                  thoughtSignature: (part as any).thoughtSignature,
-                },
-              };
-            }
-          }
-
-          const gFinish = chunk.candidates[0].finishReason;
-          if (gFinish) {
-            let finishReason: CompletionResponse['finishReason'] = 'stop';
-            if (gFinish === 'MAX_TOKENS') finishReason = 'length';
-            else if (hasToolCall) finishReason = 'tool_calls';
-
-            yield {
-              type: AIStreamEventType.Finish,
-              finishReason,
-            };
-          }
-        }
-
-        if (chunk.usageMetadata) {
-          yield {
-            type: AIStreamEventType.Usage,
-            usage: {
-              promptTokens: chunk.usageMetadata.promptTokenCount || 0,
-              completionTokens: chunk.usageMetadata.candidatesTokenCount || 0,
-              totalTokens: chunk.usageMetadata.totalTokenCount || 0,
-            },
-          };
+        for (const event of this.extractChunkEvents(chunk)) {
+          yield event;
         }
       }
     } catch (err) {
@@ -515,20 +713,71 @@ export class GeminiProvider implements AIProvider {
   }
 
   public async embed(text: string, signal?: AbortSignal): Promise<number[]> {
-    throw new ProviderError(
-      'Embeddings are not yet supported by GeminiProvider in this implementation. Please configure an OpenAI provider for embeddings.',
-      ProviderErrorType.InvalidRequest,
-      'gemini',
-      false
-    );
+    return this.executeWithRetry(async (effectiveSignal) => {
+      const embeddingModel = 'text-embedding-004';
+      if (this.authMode !== 'api_key') {
+        const base = 'https://generativelanguage.googleapis.com';
+        const res = await fetch(
+          `${base}/v1beta/models/${encodeURIComponent(embeddingModel)}:embedContent`,
+          {
+            method: 'POST',
+            headers: this.getOAuthHeaders(),
+            body: JSON.stringify({
+              model: `models/${embeddingModel}`,
+              content: { parts: [{ text }] },
+            }),
+            signal: effectiveSignal,
+          }
+        );
+        if (!res.ok) {
+          await this.throwHttpError(res);
+        }
+        const json = (await res.json()) as { embedding?: { values?: number[] } };
+        return json.embedding?.values || [];
+      }
+
+      const response = await this.client!.models.embedContent({
+        model: embeddingModel,
+        contents: text,
+        config: { abortSignal: effectiveSignal },
+      });
+      return response.embeddings?.[0]?.values || [];
+    }, signal);
   }
 
   public async embedBatch(texts: string[], signal?: AbortSignal): Promise<number[][]> {
-    throw new ProviderError(
-      'Embeddings are not yet supported by GeminiProvider in this implementation. Please configure an OpenAI provider for embeddings.',
-      ProviderErrorType.InvalidRequest,
-      'gemini',
-      false
-    );
+    if (texts.length === 0) return [];
+    return this.executeWithRetry(async (effectiveSignal) => {
+      const embeddingModel = 'text-embedding-004';
+      if (this.authMode !== 'api_key') {
+        const base = 'https://generativelanguage.googleapis.com';
+        const res = await fetch(
+          `${base}/v1beta/models/${encodeURIComponent(embeddingModel)}:batchEmbedContents`,
+          {
+            method: 'POST',
+            headers: this.getOAuthHeaders(),
+            body: JSON.stringify({
+              requests: texts.map((text) => ({
+                model: `models/${embeddingModel}`,
+                content: { parts: [{ text }] },
+              })),
+            }),
+            signal: effectiveSignal,
+          }
+        );
+        if (!res.ok) {
+          await this.throwHttpError(res);
+        }
+        const json = (await res.json()) as { embeddings?: Array<{ values?: number[] }> };
+        return (json.embeddings || []).map((entry) => entry.values || []);
+      }
+
+      const response = await this.client!.models.embedContent({
+        model: embeddingModel,
+        contents: texts,
+        config: { abortSignal: effectiveSignal },
+      });
+      return (response.embeddings || []).map((entry) => entry.values || []);
+    }, signal);
   }
 }

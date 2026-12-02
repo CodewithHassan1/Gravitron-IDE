@@ -224,12 +224,16 @@ host.getServiceContainer().register(
       const agentSvc = host.getServiceContainer().get<AgentIpcService>(ServiceIds.AgentIpc);
       activeAgentTasks = agentSvc?.getActiveSessionCount?.() || 0;
       if (activeAgentTasks > 0) reasons.push(`${activeAgentTasks} active AI agent task(s)`);
-    } catch {}
+    } catch {
+      // Service may not be initialized yet
+    }
     try {
       const termSvc = host.getServiceContainer().get<TerminalService>(ServiceIds.Terminal);
       activeTerminals = termSvc?.listSessions?.().length || 0;
       if (activeTerminals > 0) reasons.push(`${activeTerminals} open terminal session(s)`);
-    } catch {}
+    } catch {
+      // Service may not be initialized yet
+    }
     return {
       hasActiveWork: reasons.length > 0,
       activeAgentTasks,

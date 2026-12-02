@@ -10,6 +10,7 @@ import type {
 } from '@ag/protocol';
 import { AgentManager } from '../services/ai/AgentManager';
 import { modelManager } from '../services/models/ModelManager';
+import { useAuthStore } from './auth';
 
 const agentManager = new AgentManager();
 
@@ -29,12 +30,14 @@ interface ModelStoreState {
   fetchEntitlements: (accessToken: string | null) => Promise<AccountEntitlements | null>;
   clearEntitlements: () => Promise<void>;
   refreshProviderConnections: () => Promise<ProviderConnectionInfo[]>;
+  refreshProviderModels: (providerType?: CloudProviderId) => Promise<ProviderConnectionInfo[]>;
   connectProvider: (payload: ConnectProviderRequestPayload) => Promise<ProviderConnectionInfo | null>;
   connectProviderOAuth: (payload: {
     providerType: CloudProviderId;
     authMethod?: ConnectProviderRequestPayload['authMethod'];
     projectId?: string;
     gatewayUrl?: string;
+    gatewayAccessToken?: string;
     partnerHint?: ConnectProviderRequestPayload['partnerHint'];
     planHint?: string;
   }) => Promise<ProviderConnectionInfo | null>;
@@ -100,6 +103,23 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     }
   },
 
+  refreshProviderModels: async (providerType) => {
+    if (!agentManager.isAvailable()) return [];
+    set({ providerConnectionsLoading: true });
+    try {
+      const accessToken = useAuthStore.getState().accessToken || undefined;
+      const conns = await agentManager.refreshProviderModels({
+        providerType,
+        gatewayAccessToken: accessToken,
+      });
+      set({ providerConnections: conns || [], providerConnectionsLoading: false });
+      return conns || [];
+    } catch {
+      set({ providerConnectionsLoading: false });
+      return get().providerConnections;
+    }
+  },
+
   connectProvider: async (payload) => {
     if (!agentManager.isAvailable()) return null;
     const updated = await agentManager.connectProvider(payload);
@@ -109,7 +129,11 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
 
   connectProviderOAuth: async (payload) => {
     if (!agentManager.isAvailable()) return null;
-    const updated = await agentManager.connectProviderOAuth(payload);
+    const accessToken = payload.gatewayAccessToken || useAuthStore.getState().accessToken || undefined;
+    const updated = await agentManager.connectProviderOAuth({
+      ...payload,
+      gatewayAccessToken: accessToken,
+    });
     await get().refreshProviderConnections();
     return updated;
   },
@@ -130,6 +154,9 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     if (!agentManager.isAvailable()) return;
     const conns = await agentManager.setActiveUser(userId);
     set({ providerConnections: conns || [] });
+    if ((conns || []).some((c) => c.status === 'connected')) {
+      void get().refreshProviderModels();
+    }
   },
 
   refreshLocalModels: async () => {
@@ -176,3 +203,24 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     set({ localSnapshot: { ...snap, runtime: status, models: updatedModels } });
   },
 }));
+
+if (typeof window !== 'undefined') {
+  useAuthStore.subscribe((state, prevState) => {
+    const store = useModelStore.getState();
+    if (
+      state.status === 'AUTHENTICATED' &&
+      state.accessToken &&
+      (state.accessToken !== prevState.accessToken || prevState.status !== 'AUTHENTICATED')
+    ) {
+      void store
+        .syncActiveUser(state.user?.id || null)
+        .then(() => useModelStore.getState().clearEntitlements())
+        .then(() => useModelStore.getState().fetchEntitlements(state.accessToken));
+    } else if (
+      (state.status === 'UNAUTHENTICATED' || state.status === 'SESSION_EXPIRED') &&
+      prevState.status !== state.status
+    ) {
+      void store.clearEntitlements();
+    }
+  });
+}

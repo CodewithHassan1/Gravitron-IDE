@@ -18,6 +18,12 @@ import {
   resolveOpenAISubscriptionEntitlement,
 } from './ProviderSubscriptionMatrix';
 import { ProviderFactory } from '@ag/ai-providers';
+import {
+  CODE_ASSIST_DEFAULT_MODELS,
+  discoverAnthropicModels,
+  discoverGeminiModels,
+  discoverOpenAIModels,
+} from './providerModelDiscovery';
 
 export type CloudProviderType = 'anthropic' | 'openai' | 'gemini';
 
@@ -48,8 +54,11 @@ export const SUPPORTED_PROVIDERS: Record<
   },
   gemini: {
     name: 'Google Gemini',
-    defaultModel: 'gemini-3.5-flash',
+    defaultModel: 'gemini-2.5-flash',
     supportedModels: [
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-pro',
       'gemini-3.5-flash',
       'gemini-3.5-flash-lite',
       'gemini-3.8-flash',
@@ -912,6 +921,8 @@ export class SecureCredentialStore {
         expiresAt?: number;
         authMethod: ProviderAuthMethod;
         accessLayer: ProviderAccessLayer;
+        executionAuthMode?: 'oauth_bearer' | 'code_assist';
+        projectId?: string;
         baseURL?: string;
         needsRefresh: boolean;
       }
@@ -966,6 +977,12 @@ export class SecureCredentialStore {
       }
 
       const needsRefresh = Boolean(oauth.expiresAt && oauth.expiresAt <= Date.now() + 30_000);
+      const executionAuthMode: 'oauth_bearer' | 'code_assist' | undefined =
+        providerType === 'gemini'
+          ? meta?.subscription?.tierId === 'gemini_developer_api'
+            ? 'oauth_bearer'
+            : 'code_assist'
+          : undefined;
       return {
         kind: 'oauth_bearer',
         token: oauth.accessToken,
@@ -973,6 +990,8 @@ export class SecureCredentialStore {
         expiresAt: oauth.expiresAt,
         authMethod: activeAuth,
         accessLayer: meta?.accessLayer || 'official_third_party_subscription',
+        executionAuthMode,
+        projectId: meta?.projectId,
         baseURL,
         needsRefresh,
       };
@@ -1046,6 +1065,81 @@ export class SecureCredentialStore {
     return this.getProviderConnections().find((c) => c.providerType === providerType)!;
   }
 
+  public async refreshProviderModels(
+    providerType?: CloudProviderId
+  ): Promise<ProviderConnectionInfo[]> {
+    this.ensureLoaded();
+    const targets: CloudProviderId[] = providerType
+      ? [providerType]
+      : (['gemini', 'openai', 'anthropic'] as CloudProviderId[]);
+
+    for (const pt of targets) {
+      const cred = this.getExecutionCredential(pt);
+      if (cred.kind === 'blocked') {
+        continue;
+      }
+
+      const meta = this.connectionMeta.get(pt);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        let discoveryRes: { ok: boolean; status: number; models: string[]; errorBody?: string };
+        if (pt === 'gemini') {
+          discoveryRes = await discoverGeminiModels({
+            apiKey: cred.kind === 'api_key' ? cred.token : undefined,
+            accessToken: cred.kind === 'oauth_bearer' ? cred.token : undefined,
+            projectId: cred.kind === 'oauth_bearer' ? cred.projectId : meta?.projectId,
+            baseURL:
+              cred.kind === 'oauth_bearer' && cred.executionAuthMode === 'code_assist'
+                ? undefined
+                : cred.baseURL,
+            signal: controller.signal,
+          });
+        } else if (pt === 'openai') {
+          discoveryRes = await discoverOpenAIModels({
+            credential: cred.token,
+            baseURL: cred.baseURL,
+            signal: controller.signal,
+          });
+        } else {
+          discoveryRes = await discoverAnthropicModels({
+            apiKey: cred.token,
+            baseURL: cred.baseURL,
+            signal: controller.signal,
+          });
+        }
+
+        if (discoveryRes.ok && discoveryRes.models.length > 0 && meta) {
+          meta.availableModels = discoveryRes.models;
+          meta.lastValidatedAt = Date.now();
+          meta.error = undefined;
+          const currentModel = this.providerModels.get(pt);
+          if (!currentModel || !discoveryRes.models.includes(currentModel)) {
+            this.providerModels.set(pt, discoveryRes.models[0]);
+          }
+          this.connectionMeta.set(pt, meta);
+        } else if (
+          pt === 'gemini' &&
+          cred.kind === 'oauth_bearer' &&
+          cred.executionAuthMode === 'code_assist' &&
+          meta &&
+          meta.availableModels.length === 0
+        ) {
+          meta.availableModels = [...CODE_ASSIST_DEFAULT_MODELS];
+          meta.lastValidatedAt = Date.now();
+          this.connectionMeta.set(pt, meta);
+        }
+      } catch {
+        // Non-fatal: preserve existing valid credentials and cached models
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    this.saveToDisk();
+    return this.getProviderConnections();
+  }
+
   private async validateAndDiscoverModels(
     providerType: CloudProviderId,
     apiKey: string,
@@ -1061,67 +1155,37 @@ export class SecureCredentialStore {
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
       if (providerType === 'gemini') {
-        const base = (baseURL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
-        const res = await fetch(`${base}/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
-          signal: controller.signal,
-        });
+        const res = await discoverGeminiModels({ apiKey, baseURL, signal: controller.signal });
         if (!res.ok) {
-          return this.classifyProviderHttpError(providerType, res.status, await res.text().catch(() => ''));
+          return this.classifyProviderHttpError(providerType, res.status, res.errorBody || '');
         }
-        const json = (await res.json()) as {
-          models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
-        };
-        const discovered = (json.models || [])
-          .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-          .map((m) => String(m.name || '').replace(/^models\//, ''))
-          .filter((id) => id.length > 0);
         return {
           status: 'connected',
-          availableModels: discovered.length ? discovered : SUPPORTED_PROVIDERS.gemini.supportedModels,
+          availableModels: res.models.length ? res.models : SUPPORTED_PROVIDERS.gemini.supportedModels,
           accountIdentity: 'Gemini Developer API Key',
         };
       }
 
       if (providerType === 'openai') {
-        const base = (baseURL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-        const res = await fetch(`${base}/models`, {
-          headers: { Authorization: `Bearer ${apiKey}` },
-          signal: controller.signal,
-        });
+        const res = await discoverOpenAIModels({ credential: apiKey, baseURL, signal: controller.signal });
         if (!res.ok) {
-          return this.classifyProviderHttpError(providerType, res.status, await res.text().catch(() => ''));
+          return this.classifyProviderHttpError(providerType, res.status, res.errorBody || '');
         }
-        const json = (await res.json()) as { data?: Array<{ id?: string; owned_by?: string }> };
-        const discovered = (json.data || [])
-          .map((m) => String(m.id || ''))
-          .filter((id) => /^(gpt-|o1|o3|o4|codex)/i.test(id))
-          .sort();
         return {
           status: 'connected',
-          availableModels: discovered.length ? discovered : SUPPORTED_PROVIDERS.openai.supportedModels,
+          availableModels: res.models.length ? res.models : SUPPORTED_PROVIDERS.openai.supportedModels,
           accountIdentity: 'OpenAI API Organization',
         };
       }
 
       // Anthropic
-      const base = (baseURL || 'https://api.anthropic.com').replace(/\/+$/, '');
-      const res = await fetch(`${base}/v1/models`, {
-        headers: {
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        signal: controller.signal,
-      });
+      const res = await discoverAnthropicModels({ apiKey, baseURL, signal: controller.signal });
       if (!res.ok) {
-        return this.classifyProviderHttpError(providerType, res.status, await res.text().catch(() => ''));
+        return this.classifyProviderHttpError(providerType, res.status, res.errorBody || '');
       }
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
-      const discovered = (json.data || [])
-        .map((m) => String(m.id || ''))
-        .filter((id) => id.length > 0);
       return {
         status: 'connected',
-        availableModels: discovered.length ? discovered : SUPPORTED_PROVIDERS.anthropic.supportedModels,
+        availableModels: res.models.length ? res.models : SUPPORTED_PROVIDERS.anthropic.supportedModels,
         accountIdentity: 'Anthropic Console API Key',
       };
     } catch (err: any) {

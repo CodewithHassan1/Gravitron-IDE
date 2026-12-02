@@ -98,6 +98,7 @@ export const Channels = {
     GetEntitlementsRequest: 'agent/getEntitlementsRequest',
     ClearEntitlementsRequest: 'agent/clearEntitlementsRequest',
     GetProviderConnectionsRequest: 'agent/getProviderConnectionsRequest',
+    RefreshProviderModelsRequest: 'agent/refreshProviderModelsRequest',
     ConnectProviderRequest: 'agent/connectProviderRequest',
     DisconnectProviderRequest: 'agent/disconnectProviderRequest',
     ConnectProviderOAuthRequest: 'agent/connectProviderOAuthRequest',

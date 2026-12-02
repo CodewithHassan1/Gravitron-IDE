@@ -425,7 +425,9 @@ export class NodeDebugService implements IService, IIpcService {
     if (this.ws) {
       try {
         this.ws.close();
-      } catch {}
+      } catch {
+        // Ignore WebSocket close errors during teardown
+      }
       this.ws = null;
     }
     if (this.proc) {
@@ -433,7 +435,9 @@ export class NodeDebugService implements IService, IIpcService {
       this.proc = null;
       try {
         p.kill('SIGKILL');
-      } catch {}
+      } catch {
+        // Ignore already-exited child process
+      }
     }
     this.isPaused = false;
     this.sessionId = null;

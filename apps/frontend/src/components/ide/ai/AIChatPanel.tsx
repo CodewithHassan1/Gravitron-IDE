@@ -55,12 +55,16 @@ import {
   HardDrive,
   Lock,
   Store,
+  RefreshCw,
 } from 'lucide-react';
 import { useModelStore } from '../../../stores/useModelStore';
 import { modelManager } from '../../../services/models/ModelManager';
 
 const DEFAULT_MODELS: Record<AgentProtocol.SupportedProviderType, string[]> = {
   gemini: [
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash-lite',
     'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
     'gemini-3.8-flash',
@@ -77,6 +81,9 @@ const DEFAULT_MODELS: Record<AgentProtocol.SupportedProviderType, string[]> = {
 };
 
 const MODEL_FRIENDLY_NAMES: Record<string, string> = {
+  'gemini-2.5-flash': 'Gemini 2.5 Flash',
+  'gemini-2.5-pro': 'Gemini 2.5 Pro',
+  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
   'gemini-3.5-flash': 'Gemini 3.5 Flash',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
@@ -183,7 +190,9 @@ export function AIChatPanel() {
 
   const [agentManager, setAgentManager] = useState<AgentManager | null>(null);
   const providerConnections = useModelStore((s) => s.providerConnections);
+  const providerConnectionsLoading = useModelStore((s) => s.providerConnectionsLoading);
   const refreshProviderConnections = useModelStore((s) => s.refreshProviderConnections);
+  const refreshProviderModels = useModelStore((s) => s.refreshProviderModels);
   const syncActiveUser = useModelStore((s) => s.syncActiveUser);
   const localSnapshot = useModelStore((s) => s.localSnapshot);
   const refreshLocalModels = useModelStore((s) => s.refreshLocalModels);
@@ -197,9 +206,13 @@ export function AIChatPanel() {
 
   useEffect(() => {
     if (agentManager?.isAvailable()) {
-      void refreshProviderConnections();
+      void refreshProviderConnections().then((conns) => {
+        if ((conns || []).some((c) => c.status === 'connected')) {
+          void refreshProviderModels();
+        }
+      });
     }
-  }, [agentManager, refreshProviderConnections]);
+  }, [agentManager, refreshProviderConnections, refreshProviderModels]);
 
   useEffect(() => {
     if (modelManager.isAvailable()) {
@@ -211,9 +224,10 @@ export function AIChatPanel() {
 
   const [selectedProvider, setSelectedProvider] =
     useState<AgentProtocol.SupportedProviderType>('gemini');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-3.5-flash');
+  const [selectedModel, setSelectedModel] = useState<string>('gemini-2.5-flash');
   const [providerConfig, setProviderConfig] =
     useState<AgentProtocol.GetProviderConfigResponsePayload | null>(null);
+  const hasManuallySelectedModelRef = useRef(false);
 
   // UI state toggles
   const [isSearching, setIsSearching] = useState(false);
@@ -313,8 +327,10 @@ export function AIChatPanel() {
         .then((cfg) => {
           if (!cfg) return;
           setProviderConfig(cfg);
-          setSelectedProvider(cfg.activeProvider);
-          setSelectedModel(cfg.activeModel);
+          if (!hasManuallySelectedModelRef.current) {
+            setSelectedProvider(cfg.activeProvider);
+            setSelectedModel(cfg.activeModel);
+          }
         })
         .catch(() => {});
 
@@ -333,6 +349,50 @@ export function AIChatPanel() {
       setAgentManager(null);
     };
   }, []);
+
+  // Automatically pick a ready connected account (OAuth free-tier / subscription / API key / local) and live model
+  useEffect(() => {
+    const installedLocal = localSnapshot?.models.find((m) => m.installState === 'installed');
+    const currentCloudConn =
+      selectedProvider !== 'local'
+        ? providerConnections.find((c) => c.providerType === selectedProvider)
+        : undefined;
+    const currentCloudLegacyReady = Boolean(
+      selectedProvider !== 'local' &&
+        !currentCloudConn &&
+        providerConfig?.providers.find((p) => p.type === selectedProvider)?.isConfigured
+    );
+    const currentReady =
+      selectedProvider === 'local'
+        ? Boolean(installedLocal)
+        : currentCloudConn?.status === 'connected' || currentCloudLegacyReady;
+
+    if (
+      currentReady &&
+      currentCloudConn?.status === 'connected' &&
+      currentCloudConn.availableModels.length > 0 &&
+      !currentCloudConn.availableModels.includes(selectedModel) &&
+      !hasManuallySelectedModelRef.current
+    ) {
+      setSelectedModel(currentCloudConn.availableModels[0]);
+      return;
+    }
+
+    if (!currentReady && !hasManuallySelectedModelRef.current) {
+      const firstReadyCloud = providerConnections.find(
+        (c) => c.status === 'connected' && c.availableModels.length > 0
+      );
+      if (firstReadyCloud) {
+        setSelectedProvider(firstReadyCloud.providerType);
+        setSelectedModel(firstReadyCloud.availableModels[0]);
+        return;
+      }
+      if (installedLocal) {
+        setSelectedProvider('local');
+        setSelectedModel(installedLocal.entry.id);
+      }
+    }
+  }, [localSnapshot, providerConfig, providerConnections, selectedModel, selectedProvider]);
 
   // Keep a single continuous event subscription across agentId changes so startup events are never missed
   useEffect(() => {
@@ -441,11 +501,11 @@ export function AIChatPanel() {
       } else {
         const providerEntry = providerConfig?.providers.find((p) => p.type === selectedProvider);
         const connInfo = providerConnections.find((c) => c.providerType === selectedProvider);
-        const hasByok = Boolean(providerEntry?.isConfigured || connInfo?.status === 'connected');
+        const providerReady = Boolean(providerEntry?.isConfigured || connInfo?.status === 'connected');
 
-        if (!hasByok) {
+        if (!providerReady) {
           throw new Error(
-            `${selectedProvider.toUpperCase()} (${selectedModel}) is not connected. Open AI Provider Connections in Settings and connect your ${selectedProvider} developer API key, or select an installed Local Offline Model.`
+            `${selectedProvider.toUpperCase()} (${selectedModel}) is not connected. Open Subscriptions & Providers to sign in with your Google/ChatGPT account (no paid API key required for free tiers) or choose an installed Local Offline Model.`
           );
         }
         if (
@@ -774,7 +834,7 @@ export function AIChatPanel() {
     localActiveMeta?.entry.name ||
     MODEL_FRIENDLY_NAMES[selectedModel] ||
     selectedModel ||
-    'Gemini 3.5 Flash';
+    'Gemini 2.5 Flash';
 
   // Filter messages if search is active
   const filteredMessages = useMemo(() => {
@@ -1663,13 +1723,24 @@ export function AIChatPanel() {
                 {/* Model Picker Popover - Pure model selection without manual API key entry */}
                 {isModelPickerOpen && (
                   <div className="absolute left-0 bottom-8 w-72 max-h-[400px] overflow-y-auto bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl p-1.5 z-50 text-xs space-y-1.5">
-                    <div className="flex items-center justify-between px-2 py-1">
+                    <div className="flex items-center justify-between px-2 py-1 gap-1.5">
                       <span className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Select AI Model
                       </span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-medium">
-                        {providerConnections.filter((c) => c.status === 'connected').length}/3 Cloud Connected
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void refreshProviderModels()}
+                          disabled={providerConnectionsLoading}
+                          title="Refresh available account models"
+                          className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+                        >
+                          <RefreshCw className={cn('w-3 h-3', providerConnectionsLoading && 'animate-spin')} />
+                        </button>
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-medium">
+                          {providerConnections.filter((c) => c.status === 'connected').length}/3 Cloud Connected
+                        </span>
+                      </div>
                     </div>
 
                     {/* Local Offline Models */}
@@ -1695,6 +1766,7 @@ export function AIChatPanel() {
                               <button
                                 key={m.entry.id}
                                 onClick={() => {
+                                  hasManuallySelectedModelRef.current = true;
                                   setSelectedProvider('local');
                                   setSelectedModel(m.entry.id);
                                   setIsModelPickerOpen(false);
@@ -1760,11 +1832,17 @@ export function AIChatPanel() {
                       const executableReady = Boolean(
                         conn?.status === 'connected' || (!conn && legacyConfigured) || (legacyConfigured && !isBlockedStatus && conn?.authMethod === 'api_key')
                       );
+                      const isOAuthAccount =
+                        conn?.authMethod === 'chatgpt_oauth' ||
+                        conn?.authMethod === 'google_cloud_adc' ||
+                        conn?.authMethod === 'google_ai_oauth';
                       const routeBadge =
                         conn?.status === 'connected'
-                          ? conn.authMethod === 'chatgpt_oauth' || conn.authMethod === 'google_cloud_adc'
-                            ? 'Subscription'
-                            : 'API Key'
+                          ? conn.subscription?.tierId === 'gemini_code_assist_free'
+                            ? 'Free Account'
+                            : isOAuthAccount
+                              ? 'Account OAuth'
+                              : 'API Key'
                           : conn?.status === 'usage_limit_reached'
                             ? 'Quota Reached'
                             : conn?.status === 'unsupported_subscription_auth'
@@ -1775,7 +1853,7 @@ export function AIChatPanel() {
 
                       const modelsToShow =
                         executableReady && conn?.availableModels?.length
-                          ? conn.availableModels.slice(0, 8)
+                          ? conn.availableModels.slice(0, 25)
                           : executableReady
                             ? DEFAULT_MODELS[key]
                             : [];
@@ -1804,6 +1882,7 @@ export function AIChatPanel() {
                                 <button
                                   key={m}
                                   onClick={() => {
+                                    hasManuallySelectedModelRef.current = true;
                                     setSelectedProvider(key);
                                     setSelectedModel(m);
                                     setIsModelPickerOpen(false);
@@ -1834,10 +1913,10 @@ export function AIChatPanel() {
                             >
                               <span className="truncate">
                                 {conn?.status === 'unsupported_subscription_auth'
-                                  ? `${conn.subscription?.tierDisplayName || label}: Connect API Key / Code Assist`
+                                  ? `${conn.subscription?.tierDisplayName || label}: Connect Code Assist or API Key`
                                   : conn?.status === 'usage_limit_reached'
-                                    ? 'Subscription quota exhausted — switch or use API key'
-                                    : `Connect ${label} Subscription or API Key...`}
+                                    ? 'Account quota exhausted — switch or use API key'
+                                    : `Connect ${label} Account or API Key...`}
                               </span>
                               <KeyRound className="w-2.5 h-2.5 shrink-0 text-zinc-500" />
                             </button>
@@ -1880,10 +1959,13 @@ export function AIChatPanel() {
                               {selectedProvider === 'local'
                                 ? 'Local'
                                 : activeConn?.status === 'connected'
-                                  ? activeConn.authMethod === 'chatgpt_oauth' ||
-                                    activeConn.authMethod === 'google_cloud_adc'
-                                    ? 'Subscription'
-                                    : 'API Ready'
+                                  ? activeConn.subscription?.tierId === 'gemini_code_assist_free'
+                                    ? 'Free Account'
+                                    : activeConn.authMethod === 'chatgpt_oauth' ||
+                                        activeConn.authMethod === 'google_cloud_adc' ||
+                                        activeConn.authMethod === 'google_ai_oauth'
+                                      ? 'Account OAuth'
+                                      : 'API Ready'
                                   : ready
                                     ? 'Ready'
                                     : 'Setup needed'}

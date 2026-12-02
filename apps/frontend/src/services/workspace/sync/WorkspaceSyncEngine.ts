@@ -199,9 +199,7 @@ export class WorkspaceSyncEngine {
       await this.persistence.saveSnapshot(this.workspaceId, snapshot);
       this.history.push(snapshot);
 
-      for (const op of operations) {
-        this.queue.cancel(op.id);
-      }
+      this.queue.cancelBatch(operations.map((op) => op.id));
       this.state.updatePendingCount(this.queue.size);
       this.state.transition(SyncStateStatus.Idle);
       this.eventEmitter.emit('SyncCompleted', {

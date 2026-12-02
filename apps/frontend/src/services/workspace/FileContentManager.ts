@@ -11,36 +11,47 @@ export class FileContentManager {
   private saveQueue: Set<string> = new Set();
   private isSaving: boolean = false;
   private conflictManager: FileConflictManager;
+  private listenerDisposables: Array<() => void> = [];
 
   constructor(private workspaceManager: IWorkspaceContentHost) {
     this.conflictManager = new FileConflictManager(workspaceManager);
-    this.setupEventListeners();
   }
 
-  private setupEventListeners() {
-    WorkspaceEvents.on(WorkspaceEventType.WorkspaceClosed, () => {
-      this.buffers.clear();
-      this.saveQueue.clear();
-    });
+  public attachListeners(): void {
+    if (this.listenerDisposables.length > 0) return;
 
-    WorkspaceEvents.on(WorkspaceEventType.FileRenamed, (event) => {
-      const { nodeId, newPath } = event.payload!;
-      const buffer = this.buffers.get(nodeId);
-      if (buffer) {
-        buffer.path = newPath;
-      }
-    });
-
-    WorkspaceEvents.on(WorkspaceEventType.FileMoved, (event) => {
-      const { nodeId, newPath } = event.payload!;
-      const buffer = this.buffers.get(nodeId);
-      if (buffer) {
-        buffer.path = newPath;
-      }
-    });
+    this.listenerDisposables.push(
+      WorkspaceEvents.on(WorkspaceEventType.WorkspaceClosed, () => {
+        this.buffers.clear();
+        this.saveQueue.clear();
+      }),
+      WorkspaceEvents.on(WorkspaceEventType.FileRenamed, (event) => {
+        const { nodeId, newPath } = event.payload!;
+        const buffer = this.buffers.get(nodeId);
+        if (buffer) {
+          buffer.path = newPath;
+        }
+      }),
+      WorkspaceEvents.on(WorkspaceEventType.FileMoved, (event) => {
+        const { nodeId, newPath } = event.payload!;
+        const buffer = this.buffers.get(nodeId);
+        if (buffer) {
+          buffer.path = newPath;
+        }
+      })
+    );
 
     // We do NOT immediately delete the buffer on FileDeleted.
     // It remains in memory until explicitly closed.
+  }
+
+  public dispose(): void {
+    for (const unsubscribe of this.listenerDisposables) {
+      unsubscribe();
+    }
+    this.listenerDisposables = [];
+    this.buffers.clear();
+    this.saveQueue.clear();
   }
 
   public async openFile(nodeId: string): Promise<OpenFileBuffer> {

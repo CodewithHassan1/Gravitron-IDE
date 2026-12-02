@@ -1,6 +1,17 @@
 import { AgentProtocol } from '@ag/protocol';
 import { getAuthClient } from '../../utils/gateway';
-import { useAuthStore } from '../../stores/auth';
+
+export interface AgentAuthBridge {
+  getTokens: () => { accessToken?: string; refreshToken?: string };
+  onTokensUpdated: (accessToken: string, refreshToken?: string) => void;
+  onSessionExpired: () => void;
+}
+
+let registeredAuthBridge: AgentAuthBridge | null = null;
+
+export function registerAgentAuthBridge(bridge: AgentAuthBridge | null): void {
+  registeredAuthBridge = bridge;
+}
 
 function isJwtExpired(token: string, skewMs: number = 30_000): boolean {
   try {
@@ -94,9 +105,9 @@ export class AgentManager {
     if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
       return {};
     }
-    const authState = useAuthStore.getState();
-    let accessToken = authState.accessToken || undefined;
-    let refreshToken = authState.refreshToken || undefined;
+    const bridgeTokens = registeredAuthBridge?.getTokens() || {};
+    let accessToken = bridgeTokens.accessToken || undefined;
+    let refreshToken = bridgeTokens.refreshToken || undefined;
 
     try {
       if (!accessToken) {
@@ -131,9 +142,18 @@ export class AgentManager {
         const client = getAuthClient();
         const refreshed = await client.refresh({ refreshToken });
         if (refreshed?.accessToken) {
-          useAuthStore
-            .getState()
-            .updateTokens(refreshed.accessToken, refreshed.refreshToken || refreshToken);
+          if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+            try {
+              localStorage.setItem('ag_access_token', refreshed.accessToken);
+              localStorage.setItem('ag_refresh_token', refreshed.refreshToken || refreshToken);
+            } catch {
+              // ignore storage errors
+            }
+          }
+          registeredAuthBridge?.onTokensUpdated(
+            refreshed.accessToken,
+            refreshed.refreshToken || refreshToken
+          );
           return refreshed.accessToken;
         }
       } catch (err: any) {
@@ -141,7 +161,7 @@ export class AgentManager {
       }
     }
 
-    useAuthStore.getState().setStatus('SESSION_EXPIRED');
+    registeredAuthBridge?.onSessionExpired();
     throw new Error('Your session has expired. Please sign in again to run the agent.');
   }
 
@@ -293,6 +313,24 @@ export class AgentManager {
     return await api.getProviderConnections();
   }
 
+  async refreshProviderModels(payload?: {
+    providerType?: string;
+    gatewayUrl?: string;
+    gatewayAccessToken?: string;
+  }): Promise<any[]> {
+    if (!this.isAvailable()) return [];
+    const gatewayAccessToken =
+      payload?.gatewayAccessToken ||
+      registeredAuthBridge?.getTokens()?.accessToken ||
+      undefined;
+    return (
+      (await (window as any).agApi?.agent?.refreshProviderModels?.({
+        ...payload,
+        gatewayAccessToken,
+      })) || []
+    );
+  }
+
   async connectProvider(payload: any): Promise<any> {
     const api = this.ensureAvailable('connectProvider');
     return await api.connectProvider(payload);
@@ -300,7 +338,14 @@ export class AgentManager {
 
   async connectProviderOAuth(payload: any): Promise<any> {
     const api = this.ensureAvailable('connectProviderOAuth');
-    return await api.connectProviderOAuth(payload);
+    const gatewayAccessToken =
+      payload?.gatewayAccessToken ||
+      registeredAuthBridge?.getTokens()?.accessToken ||
+      undefined;
+    return await api.connectProviderOAuth({
+      ...payload,
+      gatewayAccessToken,
+    });
   }
 
   async cancelProviderOAuth(): Promise<{ cancelled: boolean }> {

@@ -96,6 +96,22 @@ export interface ConnectProviderRequestPayload {
   planHint?: string;
 }
 
+export interface ConnectProviderOAuthRequestPayload {
+  providerType: CloudProviderId;
+  authMethod?: ProviderAuthMethod;
+  projectId?: string;
+  gatewayUrl?: string;
+  gatewayAccessToken?: string;
+  /** Optional local loopback port or timeout override */
+  timeoutMs?: number;
+}
+
+export interface RefreshProviderModelsRequestPayload {
+  providerType?: CloudProviderId;
+  gatewayUrl?: string;
+  gatewayAccessToken?: string;
+}
+
 export interface DisconnectProviderRequestPayload {
   providerType: CloudProviderId;
 }
@@ -143,6 +159,39 @@ export interface AccountEntitlements {
 }
 
 export const CLOUD_MODEL_CATALOG: CloudModelCatalogEntry[] = [
+  {
+    id: 'gemini-2.5-flash-lite',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Flash Lite',
+    description: 'Lightweight, fast Gemini 2.5 model for quick queries and edits.',
+    requiredPlan: 'FREE',
+    executionRoute: 'byok',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-2.5-flash',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Flash',
+    description: 'Recommended Gemini 2.5 coding and tool-calling model with 1M context.',
+    requiredPlan: 'FREE',
+    executionRoute: 'byok',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
+  {
+    id: 'gemini-2.5-pro',
+    providerType: 'gemini',
+    name: 'Gemini 2.5 Pro',
+    description: 'High-capability Gemini 2.5 reasoning and complex repository refactoring model.',
+    requiredPlan: 'PRO',
+    executionRoute: 'byok',
+    contextWindow: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+  },
   {
     id: 'gemini-3.5-flash-lite',
     providerType: 'gemini',

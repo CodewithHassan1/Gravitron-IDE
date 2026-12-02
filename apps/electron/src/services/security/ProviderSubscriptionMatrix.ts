@@ -33,6 +33,13 @@ export const GOOGLE_AI_ENTITLEMENT_MATRIX: GoogleMatrixEntry[] = [
       'Consumer Ultra benefits only; third-party IDEs require Gemini Developer API key or Code Assist GCP project',
   },
   {
+    id: 'gemini_code_assist_free',
+    label: 'Google AI / Gemini Code Assist (Individual Free)',
+    thirdPartyPermitted: true,
+    supportedRoute:
+      'Official Google OAuth Gemini Code Assist individual free tier (auto-onboarded, no paid API key required)',
+  },
+  {
     id: 'gemini_code_assist',
     label: 'Google Workspace / Gemini Code Assist',
     thirdPartyPermitted: true,
@@ -62,6 +69,7 @@ export function resolveGoogleSubscriptionEntitlement(params: {
   active?: boolean;
   expiresAt?: string;
   hasProjectLicense?: boolean;
+  hasFreeCodeAssistTier?: boolean;
 }): SubscriptionEntitlementInfo {
   const normalizedPlan = (params.rawPlan || 'google_ai_free').trim().toLowerCase();
   const origin: SubscriptionOrigin = params.origin || 'unknown';
@@ -133,6 +141,26 @@ export function resolveGoogleSubscriptionEntitlement(params: {
       executionRoute: 'official_third_party_subscription',
       explanation:
         'Eligible Google Cloud / Workspace Gemini Code Assist license tied to your organization project.',
+    };
+  }
+
+  if (
+    normalizedPlan === 'gemini_code_assist_free' ||
+    normalizedPlan === 'free-tier' ||
+    params.hasFreeCodeAssistTier
+  ) {
+    const resolvedOrigin = origin === 'unknown' ? 'direct' : origin;
+    return {
+      tierId: 'gemini_code_assist_free',
+      tierDisplayName: 'Gemini Code Assist (Individual Free)',
+      origin: resolvedOrigin,
+      originLabel: ORIGIN_LABELS[resolvedOrigin],
+      active,
+      expiresAt: params.expiresAt,
+      thirdPartyExecutionPermitted: active,
+      executionRoute: 'official_third_party_subscription',
+      explanation:
+        'Authorized via your Google account on the Gemini Code Assist individual free tier (companion project, no paid API key required).',
     };
   }
 

@@ -50,6 +50,17 @@ export class WorkspaceOperationQueue {
   }
 
   /**
+   * Remove a batch of completed/cancelled operations by ID in a single O(n) pass.
+   */
+  public cancelBatch(operationIds: Iterable<string>): number {
+    const idsToRemove = new Set(operationIds);
+    if (idsToRemove.size === 0) return 0;
+    const initialLength = this.queue.length;
+    this.queue = this.queue.filter((op) => !idsToRemove.has(op.id));
+    return initialLength - this.queue.length;
+  }
+
+  /**
    * Replace the entire queue (useful for replay from persisted state).
    */
   public restore(operations: WorkspaceOperation[]): void {

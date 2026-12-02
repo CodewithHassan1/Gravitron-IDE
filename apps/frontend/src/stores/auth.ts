@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { useModelStore } from './useModelStore';
+import { registerAgentAuthBridge } from '../services/ai/AgentManager';
 
 export type AuthStatus =
   | 'UNAUTHENTICATED'
@@ -40,12 +40,6 @@ export const useAuthStore = create<AuthState>()(
           }
         }
         set({ accessToken, refreshToken: refreshToken ?? null, user, status });
-        if (accessToken && status === 'AUTHENTICATED') {
-          void useModelStore
-            .getState()
-            .clearEntitlements()
-            .then(() => useModelStore.getState().fetchEntitlements(accessToken));
-        }
       },
       updateTokens: (accessToken, refreshToken) => {
         if (typeof window !== 'undefined') {
@@ -63,9 +57,6 @@ export const useAuthStore = create<AuthState>()(
           refreshToken: refreshToken ?? state.refreshToken,
           status: 'AUTHENTICATED',
         }));
-        if (accessToken) {
-          void useModelStore.getState().fetchEntitlements(accessToken);
-        }
       },
       logout: () => {
         if (typeof window !== 'undefined') {
@@ -78,12 +69,10 @@ export const useAuthStore = create<AuthState>()(
           }
         }
         set({ accessToken: null, refreshToken: null, user: null, status: 'UNAUTHENTICATED' });
-        void useModelStore.getState().clearEntitlements();
       },
       setStatus: (status) => {
         if (status === 'SESSION_EXPIRED' || status === 'UNAUTHENTICATED') {
           set({ status, accessToken: null, refreshToken: null, user: null });
-          void useModelStore.getState().clearEntitlements();
           return;
         }
         set({ status });
@@ -94,3 +83,19 @@ export const useAuthStore = create<AuthState>()(
     }
   )
 );
+
+registerAgentAuthBridge({
+  getTokens: () => {
+    const state = useAuthStore.getState();
+    return {
+      accessToken: state.accessToken || undefined,
+      refreshToken: state.refreshToken || undefined,
+    };
+  },
+  onTokensUpdated: (accessToken, refreshToken) => {
+    useAuthStore.getState().updateTokens(accessToken, refreshToken);
+  },
+  onSessionExpired: () => {
+    useAuthStore.getState().setStatus('SESSION_EXPIRED');
+  },
+});
