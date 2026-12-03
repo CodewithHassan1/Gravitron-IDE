@@ -15,7 +15,7 @@ function createSseStream(chunks: string[]): ReadableStream<Uint8Array> {
   });
 }
 
-describe('GeminiProvider OAuth Bearer and Cloud Code Assist support', () => {
+describe('GeminiProvider OAuth Bearer and Vertex AI OAuth support', () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -23,13 +23,16 @@ describe('GeminiProvider OAuth Bearer and Cloud Code Assist support', () => {
     globalThis.fetch = originalFetch;
   });
 
-  it('requires OAuth access token when authMode is oauth_bearer or code_assist', () => {
+  it('requires OAuth access token when authMode is oauth_bearer or vertex_ai_oauth', () => {
     expect(() =>
       ProviderFactory.createProvider('gemini', { authMode: 'oauth_bearer' })
     ).toThrow(/OAuth access token is missing/i);
     expect(() =>
-      ProviderFactory.createProvider('gemini', { authMode: 'code_assist' })
+      ProviderFactory.createProvider('gemini', { authMode: 'vertex_ai_oauth', projectId: 'p1' })
     ).toThrow(/OAuth access token is missing/i);
+    expect(() =>
+      ProviderFactory.createProvider('gemini', { authMode: 'vertex_ai_oauth', oauthAccessToken: 'tok' })
+    ).toThrow(/projectId is required/i);
   });
 
   it('executes completeChat and embeddings via Google OAuth Bearer without API key', async () => {
@@ -109,34 +112,42 @@ describe('GeminiProvider OAuth Bearer and Cloud Code Assist support', () => {
     ]);
   });
 
-  it('streams SSE and wraps Code Assist v1internal envelope with projectId', async () => {
+  it('streams SSE tool calls via official generativelanguage OAuth and Vertex AI OAuth without private endpoints', async () => {
     const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
-      expect(url).toBe('https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse');
+      expect(url).not.toContain('cloudcode-pa');
+      expect(url).not.toContain('v1internal');
+      const headers = (init?.headers || {}) as Record<string, string>;
+      expect(headers.Authorization).toBe('Bearer ya29.oauth-stream-token');
       const body = JSON.parse(String(init?.body || '{}'));
-      expect(body.project).toBe('code-assist-free-proj');
-      expect(body.model).toBe('gemini-2.5-flash');
-      expect(body.request.contents).toHaveLength(1);
-      expect(body.request.systemInstruction.role).toBe('user');
+      expect(body.contents).toHaveLength(1);
+      expect(body.systemInstruction.parts[0].text).toBe('IDE agent');
+
+      if (url.includes('aiplatform.googleapis.com')) {
+        expect(url).toBe(
+          'https://us-central1-aiplatform.googleapis.com/v1/projects/vertex-proj-1/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse'
+        );
+      } else {
+        expect(headers['x-goog-user-project']).toBe('oauth-proj-1');
+        expect(url).toBe(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse'
+        );
+      }
 
       return new Response(
         createSseStream([
           `data: ${JSON.stringify({
-            response: {
-              candidates: [{ content: { parts: [{ text: 'Hello ' }] } }],
-            },
+            candidates: [{ content: { parts: [{ text: 'Hello ' }] } }],
           })}\n\n`,
           `data: ${JSON.stringify({
-            response: {
-              candidates: [
-                {
-                  content: {
-                    parts: [{ functionCall: { name: 'list_dir', args: { path: '.' } }, thoughtSignature: 'ts-9' }],
-                  },
-                  finishReason: 'STOP',
+            candidates: [
+              {
+                content: {
+                  parts: [{ functionCall: { name: 'read_file', args: { path: 'package.json' } }, thoughtSignature: 'ts-9' }],
                 },
-              ],
-              usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4, totalTokenCount: 9 },
-            },
+                finishReason: 'STOP',
+              },
+            ],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4, totalTokenCount: 9 },
           })}\n\n`,
           'data: [DONE]\n\n',
         ]),
@@ -145,19 +156,19 @@ describe('GeminiProvider OAuth Bearer and Cloud Code Assist support', () => {
     });
     globalThis.fetch = fetchMock as any;
 
-    const provider = ProviderFactory.createProvider('gemini', {
-      authMode: 'code_assist',
-      oauthAccessToken: 'ya29.code-assist-token',
-      projectId: 'code-assist-free-proj',
+    const oauthProvider = ProviderFactory.createProvider('gemini', {
+      authMode: 'oauth_bearer',
+      oauthAccessToken: 'ya29.oauth-stream-token',
+      projectId: 'oauth-proj-1',
       maxRetries: 0,
     });
 
     const events: any[] = [];
-    for await (const ev of provider.streamChat({
+    for await (const ev of oauthProvider.streamChat({
       model: 'gemini-2.5-flash',
       messages: [
         { role: 'system', content: 'IDE agent' },
-        { role: 'user', content: 'List files' },
+        { role: 'user', content: 'Inspect package.json' },
       ],
     })) {
       events.push(ev);
@@ -165,12 +176,31 @@ describe('GeminiProvider OAuth Bearer and Cloud Code Assist support', () => {
 
     expect(events.find((e) => e.type === AIStreamEventType.TextDelta)?.content).toBe('Hello ');
     expect(events.find((e) => e.type === AIStreamEventType.ToolCallComplete)?.toolCall).toMatchObject({
-      name: 'list_dir',
-      arguments: { path: '.' },
+      name: 'read_file',
+      arguments: { path: 'package.json' },
       thoughtSignature: 'ts-9',
     });
     expect(events.find((e) => e.type === AIStreamEventType.Finish)?.finishReason).toBe('tool_calls');
     expect(events.find((e) => e.type === AIStreamEventType.Usage)?.usage.totalTokens).toBe(9);
+
+    const vertexProvider = ProviderFactory.createProvider('gemini', {
+      authMode: 'vertex_ai_oauth',
+      oauthAccessToken: 'ya29.oauth-stream-token',
+      projectId: 'vertex-proj-1',
+      location: 'us-central1',
+      maxRetries: 0,
+    });
+    const vertexEvents: any[] = [];
+    for await (const ev of vertexProvider.streamChat({
+      model: 'gemini-2.5-flash',
+      messages: [
+        { role: 'system', content: 'IDE agent' },
+        { role: 'user', content: 'Inspect package.json' },
+      ],
+    })) {
+      vertexEvents.push(ev);
+    }
+    expect(vertexEvents.find((e) => e.type === AIStreamEventType.TextDelta)?.content).toBe('Hello ');
   });
 
   it('maps 401 and 429 HTTP errors cleanly without silent retries on auth failures', async () => {

@@ -318,18 +318,34 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
         return;
       }
 
-      if (reqUrl.pathname === '/v1internal:loadCodeAssist') {
+      if (reqUrl.pathname === '/v1beta/models') {
         const auth = req.headers.authorization || '';
-        const chunks: Buffer[] = [];
-        for await (const c of req) chunks.push(c as Buffer);
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (parsed.cloudaicompanionProject === 'licensed-org-proj' && auth.startsWith('Bearer ')) {
+        const projectHeader = req.headers['x-goog-user-project'];
+        if (projectHeader === 'licensed-org-proj' && auth.startsWith('Bearer ')) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ currentTier: { id: 'standard-tier' } }));
+          res.end(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-2.5-pro',
+                  displayName: 'Gemini 2.5 Pro',
+                  description: 'Official OAuth Gemini model',
+                  inputTokenLimit: 1048576,
+                  outputTokenLimit: 65536,
+                  supportedGenerationMethods: ['generateContent', 'countTokens'],
+                },
+                {
+                  name: 'models/text-embedding-004',
+                  displayName: 'Text Embedding 004',
+                  supportedGenerationMethods: ['embedContent'],
+                },
+              ],
+            })
+          );
           return;
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ currentTier: { id: 'free-tier' } }));
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Generative Language API not enabled' } }));
         return;
       }
 
@@ -423,8 +439,8 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
       expect(jioConn.availableModels).toEqual([]);
       expect(store.getExecutionCredential('gemini').kind).toBe('blocked');
 
-      // Google Workspace / Code Assist licensed project verifies loadCodeAssist -> connected
-      const codeAssistConn = await oauthService.connectGoogleAI({
+      // Google Cloud Project OAuth verifies official /v1beta/models + x-goog-user-project -> connected (oauth_bearer)
+      const oauthProjectConn = await oauthService.connectGoogleAI({
         providerType: 'gemini',
         authMethod: 'google_cloud_adc',
         projectId: 'licensed-org-proj',
@@ -439,10 +455,18 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
           await fetch(`${redirectUri}?code=google-ca&state=${encodeURIComponent(state)}`);
         },
       });
-      expect(codeAssistConn.status).toBe('connected');
-      expect(codeAssistConn.authMethod).toBe('google_cloud_adc');
-      expect(codeAssistConn.accessLayer).toBe('official_third_party_subscription');
-      expect(store.getExecutionCredential('gemini').kind).toBe('oauth_bearer');
+      expect(oauthProjectConn.status).toBe('connected');
+      expect(oauthProjectConn.authMethod).toBe('google_cloud_adc');
+      expect(oauthProjectConn.accessLayer).toBe('official_third_party_subscription');
+      expect(oauthProjectConn.availableModels).toEqual(['gemini-2.5-pro']);
+      expect(oauthProjectConn.discoveredModelsMeta).toHaveLength(2);
+      expect(oauthProjectConn.discoveredModelsMeta?.find((m) => m.id === 'text-embedding-004')?.available).toBe(false);
+      const oauthCred = store.getExecutionCredential('gemini');
+      expect(oauthCred.kind).toBe('oauth_bearer');
+      if (oauthCred.kind === 'oauth_bearer') {
+        expect(oauthCred.executionAuthMode).toBe('oauth_bearer');
+        expect(oauthCred.projectId).toBe('licensed-org-proj');
+      }
 
       // Anthropic Linked Billing excludes consumer Pro/Max/Ultra cleanly
       const antConn = await oauthService.connectAnthropic({ providerType: 'anthropic' });
@@ -455,14 +479,16 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
     }
   });
 
-  it('connects free-tier Google Code Assist + live models via Gateway OAuth broker without clientId or projectId, and refreshes tokens', async () => {
+  it('handles official Gateway OAuth broker without v1internal calls, separates unverified consumer accounts from OAuth project access, and refreshes tokens', async () => {
     const crypto = await import('crypto');
     let lastState = '';
     let gatewayRefreshCount = 0;
+    const hitPaths: string[] = [];
 
     let brokerBaseUrl = '';
     const brokerServer = http.createServer(async (req, res) => {
       const reqUrl = new URL(req.url || '/', brokerBaseUrl);
+      hitPaths.push(reqUrl.pathname);
 
       if (reqUrl.pathname === '/api/v1/auth/google/ai/config') {
         expect(req.headers.authorization).toBe('Bearer gravitron-jwt-1');
@@ -471,7 +497,13 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
           JSON.stringify({
             configured: true,
             clientId: 'server-google-client',
-            scopes: ['openid', 'email', 'profile', 'https://www.googleapis.com/auth/cloud-platform'],
+            scopes: [
+              'openid',
+              'email',
+              'profile',
+              'https://www.googleapis.com/auth/cloud-platform',
+              'https://www.googleapis.com/auth/generative-language.retriever',
+            ],
             usesServerBroker: true,
           })
         );
@@ -505,7 +537,7 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
             accessToken: 'google-broker-access-1',
             refreshToken: 'google-broker-refresh-1',
             expiresIn: 3600,
-            email: 'freeuser@gmail.com',
+            email: 'consumer@gmail.com',
           })
         );
         return;
@@ -525,32 +557,44 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
         return;
       }
 
-      if (reqUrl.pathname === '/v1internal:loadCodeAssist') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ allowedTiers: [{ id: 'free-tier', isDefault: true }] }));
-        return;
-      }
-
-      if (reqUrl.pathname === '/v1internal:onboardUser') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            done: true,
-            response: { cloudaicompanionProject: { id: 'auto-companion-proj-7' } },
-          })
-        );
-        return;
-      }
-
       if (reqUrl.pathname === '/v1beta/models') {
         expect(req.headers.authorization).toBe('Bearer google-broker-access-1');
+        if (req.headers['x-goog-user-project'] === 'gcp-gemini-proj-1') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-2.5-pro',
+                  displayName: 'Gemini 2.5 Pro',
+                  inputTokenLimit: 1048576,
+                  outputTokenLimit: 65536,
+                  supportedGenerationMethods: ['generateContent'],
+                },
+                {
+                  name: 'models/gemini-2.5-flash',
+                  displayName: 'Gemini 2.5 Flash',
+                  inputTokenLimit: 1048576,
+                  outputTokenLimit: 65536,
+                  supportedGenerationMethods: ['generateContent'],
+                },
+              ],
+            })
+          );
+          return;
+        }
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'No GCP Gemini API project quota attached' } }));
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1beta/models/gemini-2.5-flash:generateContent') {
+        expect(req.headers.authorization).toBe('Bearer google-broker-access-1');
+        expect(req.headers['x-goog-user-project']).toBe('gcp-gemini-proj-1');
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
-            models: [
-              { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
-              { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
-            ],
+            candidates: [{ content: { parts: [{ text: 'pong' }] } }],
           })
         );
         return;
@@ -567,9 +611,17 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
     const tmpBrokerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-broker-oauth-'));
     try {
       const store = new SecureCredentialStore(path.join(tmpBrokerDir, 'creds.json'));
+      // Store an API key separately to confirm unverified Google OAuth never silently falls back to API billing
+      store.setProviderConfig({
+        providerType: 'gemini',
+        apiKey: 'AIzaTestIsolatedApiKey123456',
+        model: 'gemini-2.5-flash',
+        baseURL: brokerBaseUrl,
+      });
       const oauthService = new ProviderAccountOAuthService(store);
 
-      const conn = await oauthService.connectGoogleAI({
+      // 1) Consumer Gmail without authorized GCP project is reported honestly as unverified and blocked for third-party inference
+      const unverifiedConn = await oauthService.connectGoogleAI({
         providerType: 'gemini',
         gatewayUrl: brokerBaseUrl,
         gatewayAccessToken: 'gravitron-jwt-1',
@@ -579,26 +631,58 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
           const authUrl = new URL(authUrlStr);
           const redirectUri = authUrl.searchParams.get('redirect_uri')!;
           const state = authUrl.searchParams.get('state')!;
-          await fetch(`${redirectUri}?code=broker-code-1&state=${encodeURIComponent(state)}`);
+          await fetch(`${redirectUri}?code=broker-code-unverified&state=${encodeURIComponent(state)}`);
         },
       });
 
-      expect(conn.status).toBe('connected');
-      expect(conn.authMethod).toBe('google_ai_oauth');
-      expect(conn.accessLayer).toBe('official_third_party_subscription');
-      expect(conn.accountIdentity).toBe('freeuser@gmail.com');
-      expect(conn.projectId).toBe('auto-companion-proj-7');
-      expect(conn.subscription?.tierId).toBe('gemini_code_assist_free');
-      expect(conn.subscription?.thirdPartyExecutionPermitted).toBe(true);
-      expect(conn.availableModels).toEqual(['gemini-2.5-flash', 'gemini-2.5-pro']);
+      expect(hitPaths.some((p) => p.includes('v1internal'))).toBe(false);
+      expect(unverifiedConn.status).toBe('unsupported_subscription_auth');
+      expect(unverifiedConn.accountIdentity).toBe('consumer@gmail.com');
+      expect(unverifiedConn.subscription?.tierId).toBe('google_ai_unknown');
+      expect(unverifiedConn.subscription?.thirdPartyExecutionPermitted).toBe(false);
+      expect(store.getExecutionCredential('gemini').kind).toBe('blocked');
+
+      // 2) With authorized GCP project enabled, OAuth discovers live models and passes testProviderConnection without an API key
+      const connected = await oauthService.connectGoogleAI({
+        providerType: 'gemini',
+        authMethod: 'google_cloud_adc',
+        projectId: 'gcp-gemini-proj-1',
+        gatewayUrl: brokerBaseUrl,
+        gatewayAccessToken: 'gravitron-jwt-1',
+        apiBaseUrl: brokerBaseUrl,
+        modelsBaseUrl: brokerBaseUrl,
+        openExternal: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          const redirectUri = authUrl.searchParams.get('redirect_uri')!;
+          const state = authUrl.searchParams.get('state')!;
+          await fetch(`${redirectUri}?code=broker-code-proj&state=${encodeURIComponent(state)}`);
+        },
+      });
+
+      expect(hitPaths.some((p) => p.includes('v1internal'))).toBe(false);
+      expect(connected.status).toBe('connected');
+      expect(connected.authMethod).toBe('google_cloud_adc');
+      expect(connected.accessLayer).toBe('official_third_party_subscription');
+      expect(connected.accountIdentity).toBe('consumer@gmail.com');
+      expect(connected.projectId).toBe('gcp-gemini-proj-1');
+      expect(connected.subscription?.tierId).toBe('gemini_oauth_project');
+      expect(connected.subscription?.thirdPartyExecutionPermitted).toBe(true);
+      expect(connected.availableModels).toEqual(['gemini-2.5-flash', 'gemini-2.5-pro']);
 
       const cred = store.getExecutionCredential('gemini');
       expect(cred.kind).toBe('oauth_bearer');
       if (cred.kind === 'oauth_bearer') {
         expect(cred.token).toBe('google-broker-access-1');
-        expect(cred.executionAuthMode).toBe('code_assist');
-        expect(cred.projectId).toBe('auto-companion-proj-7');
+        expect(cred.executionAuthMode).toBe('oauth_bearer');
+        expect(cred.projectId).toBe('gcp-gemini-proj-1');
       }
+
+      const pingResult = await store.testProviderConnection({
+        providerType: 'gemini',
+        model: 'gemini-2.5-flash',
+        baseURL: `${brokerBaseUrl}/v1beta`,
+      });
+      expect(pingResult.success).toBe(true);
 
       const refreshed = await oauthService.refreshGoogleOAuthToken('google-broker-refresh-1', {
         gatewayUrl: brokerBaseUrl,
@@ -606,6 +690,14 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
       });
       expect(gatewayRefreshCount).toBe(1);
       expect(refreshed.accessToken).toBe('google-broker-access-2');
+
+      // Disconnect clears all stored OAuth + API credentials cleanly
+      store.disconnectProvider('gemini');
+      const afterDisconnect = store.getExecutionCredential('gemini');
+      expect(afterDisconnect.kind).toBe('blocked');
+      if (afterDisconnect.kind === 'blocked') {
+        expect(afterDisconnect.status).toBe('not_connected');
+      }
     } finally {
       brokerServer.close();
       fs.rmSync(tmpBrokerDir, { recursive: true, force: true });

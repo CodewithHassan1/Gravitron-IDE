@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as http from 'http';
 import { execSync } from 'child_process';
 import { AgentSession } from '../src/AgentSession';
 import { ToolRegistry } from '../src/tools/ToolRegistry';
@@ -11,7 +12,7 @@ import { ExecuteCommandTool } from '../src/tools/builtin/ExecuteCommandTool';
 import { RepositoryMapTool } from '../src/tools/builtin/RepositoryMapTool';
 import { SearchWorkspaceTool } from '../src/tools/builtin/SearchWorkspaceTool';
 import { AgentProtocol } from '@ag/protocol';
-import { AIProvider, AIStreamEventType, AIStreamEvent, CompletionRequest } from '@ag/ai-providers';
+import { AIProvider, AIStreamEventType, AIStreamEvent, CompletionRequest, GeminiProvider } from '@ag/ai-providers';
 import type { DelegationContext } from '../src/DelegationContext';
 
 /**
@@ -127,10 +128,9 @@ try {
     }
   });
 
-  it('autonomously completes a real coding task: inspect -> plan -> code -> test -> error diagnose -> fix -> verify actual behavior', async () => {
+  const createCapabilityBridge = (): AgentProtocol.IAgentCapabilityBridge => {
     const memoryStore = new Map<string, any[]>();
-
-    const capabilityBridge: AgentProtocol.IAgentCapabilityBridge = {
+    return {
       async readFile(context, relPath) {
         const fullPath = path.join(tempWorkspaceDir, relPath);
         if (!fs.existsSync(fullPath)) {
@@ -220,6 +220,10 @@ try {
         return [];
       },
     };
+  };
+
+  it('autonomously completes a real coding task: inspect -> plan -> code -> test -> error diagnose -> fix -> verify actual behavior', async () => {
+    const capabilityBridge = createCapabilityBridge();
 
     let turnCount = 0;
     const recordedRequests: CompletionRequest[] = [];
@@ -452,5 +456,159 @@ module.exports = { add, subtract };
     expect(snapshot.state).toBe(AgentProtocol.AgentState.Completed);
     expect(snapshot.plan?.steps.every((s) => s.status === 'completed')).toBe(true);
     expect(snapshot.displayMessages.length).toBeGreaterThan(10);
+  });
+
+  it('executes a real multi-turn AgentSession coding workflow via GeminiProvider (oauth_bearer) over HTTP SSE with thoughtSignature preservation', async () => {
+    const capabilityBridge = createCapabilityBridge();
+    const seenRequests: any[] = [];
+    let geminiTurn = 0;
+
+    let baseUrl = '';
+    const server = http.createServer(async (req, res) => {
+      const reqUrl = new URL(req.url || '/', baseUrl);
+      if (reqUrl.pathname === '/v1beta/models/gemini-2.5-flash:streamGenerateContent') {
+        expect(req.headers.authorization).toBe('Bearer oauth-session-token-1');
+        expect(req.headers['x-goog-user-project']).toBe('gcp-coding-project-1');
+
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        seenRequests.push(body);
+        geminiTurn += 1;
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+
+        let payload: any;
+        if (geminiTurn === 1) {
+          payload = {
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      functionCall: { name: 'read_file', args: { path: 'src/calculator.js' } },
+                      thoughtSignature: 'sig-turn-1',
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        } else if (geminiTurn === 2) {
+          payload = {
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      functionCall: {
+                        name: 'write_file',
+                        args: {
+                          path: 'src/calculator.js',
+                          content:
+                            'function add(a, b) {\n  return a + b;\n}\n\nfunction subtract(a, b) {\n  return a - b;\n}\n\nmodule.exports = { add, subtract };\n',
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        } else if (geminiTurn === 3) {
+          payload = {
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      functionCall: { name: 'execute_command', args: { command: 'node test.js' } },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        } else {
+          payload = {
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ text: 'Implemented subtract(a, b) and verified with node test.js.' }],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+          };
+        }
+
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as any;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const provider = new GeminiProvider({
+        authMode: 'oauth_bearer',
+        oauthAccessToken: 'oauth-session-token-1',
+        projectId: 'gcp-coding-project-1',
+        baseURL: `${baseUrl}/v1beta`,
+      });
+
+      const session = new AgentSession(
+        'agent-gemini-oauth-e2e',
+        'workspace-gemini-oauth',
+        delegation,
+        provider,
+        eventEmitter,
+        toolRegistry,
+        capabilityBridge,
+        {
+          autoApprove: true,
+          model: 'gemini-2.5-flash',
+          maxIterations: 10,
+        }
+      );
+
+      await session.start('Read src/calculator.js, implement subtract(a, b), and verify with node test.js.');
+
+      expect(session.state).toBe(AgentProtocol.AgentState.Completed);
+      expect(seenRequests).toHaveLength(4);
+      // Turn 2 must preserve thoughtSignature from turn 1 and supply functionResponse from read_file
+      const turn2Parts = seenRequests[1].contents.flatMap((c: any) => c.parts || []);
+      expect(turn2Parts.some((p: any) => p.thoughtSignature === 'sig-turn-1')).toBe(true);
+      expect(
+        turn2Parts.some((p: any) => p.functionResponse?.name === 'read_file' && JSON.stringify(p.functionResponse).includes('Not implemented'))
+      ).toBe(true);
+      // Turn 4 must observe real execute_command output on disk
+      const turn4Parts = seenRequests[3].contents.flatMap((c: any) => c.parts || []);
+      expect(
+        turn4Parts.some(
+          (p: any) =>
+            p.functionResponse?.name === 'execute_command' &&
+            JSON.stringify(p.functionResponse).includes('PASS: All calculator behavioral tests passed successfully')
+        )
+      ).toBe(true);
+
+      const finalOutput = execSync('node test.js', { cwd: tempWorkspaceDir, encoding: 'utf8' });
+      expect(finalOutput).toContain('PASS: All calculator behavioral tests passed successfully');
+    } finally {
+      server.close();
+    }
   });
 });

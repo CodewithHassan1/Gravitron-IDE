@@ -749,7 +749,7 @@ export function AgentSettingsView({
                         ) : (
                           <Crown className="w-3.5 h-3.5" />
                         )}
-                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google Account (Free / Workspace)'}</span>
+                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google Account'}</span>
                       </button>
 
                       {activeConn?.status === 'connected' && (
@@ -829,24 +829,72 @@ export function AgentSettingsView({
                   )}
                 </div>
 
-                {/* Google Workspace / Code Assist Optional Project Row */}
+                {/* Google Cloud Project Selection (Official OAuth x-goog-user-project) */}
                 {activeCloudProvider === 'gemini' && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <input
-                      type="text"
-                      value={codeAssistProjectInput}
-                      onChange={(e) => setCodeAssistProjectInput(e.target.value)}
-                      placeholder="Optional Google Cloud Project ID (Workspace / Code Assist)"
-                      className="flex-1 min-w-[220px] h-8 bg-background border border-border rounded-md px-2.5 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                    />
-                    <button
-                      type="button"
-                      disabled={connectingOAuth || !codeAssistProjectInput.trim() || !ipcAvailable}
-                      onClick={() => void handleStartOAuth('google_cloud_adc')}
-                      className="h-8 px-3 border border-border bg-background hover:bg-muted text-foreground text-[11px] font-medium rounded-md disabled:opacity-50 transition-colors"
-                    >
-                      Verify Code Assist Project
-                    </button>
+                  <div className="space-y-2 pt-1">
+                    {activeConn?.eligibleProjects && activeConn.eligibleProjects.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-muted-foreground">Discovered GCP Projects:</span>
+                        {activeConn.eligibleProjects.map((proj) => (
+                          <button
+                            key={proj.projectId}
+                            type="button"
+                            disabled={connectingProvider || connectingOAuth}
+                            onClick={async () => {
+                              setCodeAssistProjectInput(proj.projectId);
+                              setConnectingProvider(true);
+                              setFeedback(null);
+                              try {
+                                const res = await connectProvider({
+                                  providerType: 'gemini',
+                                  authMethod: 'google_cloud_adc',
+                                  projectId: proj.projectId,
+                                });
+                                if (res?.status === 'connected') {
+                                  const cfg = await agentManager.getProviderConfig();
+                                  setProviderConfig(cfg);
+                                  onProviderConfigChanged?.(cfg);
+                                  setFeedback({
+                                    type: 'success',
+                                    text: `Switched Google OAuth billing project to ${proj.projectId} (${res.availableModels.length} models).`,
+                                  });
+                                } else if (res) {
+                                  setFeedback({ type: 'error', text: res.error || `Status: ${res.status}` });
+                                }
+                              } finally {
+                                setConnectingProvider(false);
+                              }
+                            }}
+                            className={cn(
+                              'px-2 py-1 rounded border text-[10px] font-mono transition-colors',
+                              activeConn.projectId === proj.projectId
+                                ? 'border-primary bg-primary/15 text-primary'
+                                : 'border-border bg-background hover:bg-muted text-foreground'
+                            )}
+                          >
+                            {proj.projectId}
+                            {proj.geminiApiEnabled ? ' · Gemini API Ready' : proj.vertexAiEnabled ? ' · Vertex AI' : ''}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={codeAssistProjectInput}
+                        onChange={(e) => setCodeAssistProjectInput(e.target.value)}
+                        placeholder="Optional Google Cloud Project ID (generativelanguage.googleapis.com)"
+                        className="flex-1 min-w-[220px] h-8 bg-background border border-border rounded-md px-2.5 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                      />
+                      <button
+                        type="button"
+                        disabled={connectingOAuth || connectingProvider || !codeAssistProjectInput.trim() || !ipcAvailable}
+                        onClick={() => void handleStartOAuth('google_cloud_adc')}
+                        className="h-8 px-3 border border-border bg-background hover:bg-muted text-foreground text-[11px] font-medium rounded-md disabled:opacity-50 transition-colors"
+                      >
+                        Connect Project via OAuth
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -890,6 +938,11 @@ export function AgentSettingsView({
                       </span>
                     </div>
                     <p className="text-[11px] opacity-90">{activeConn.subscription.explanation}</p>
+                    {activeConn.usage?.summaryText && (
+                      <p className="text-[10px] text-muted-foreground">
+                        Quota/Usage: {activeConn.usage.summaryText}
+                      </p>
+                    )}
                     {activeConn.recoveryHint && !activeConn.subscription.thirdPartyExecutionPermitted && (
                       <p className="text-[11px] text-primary">{activeConn.recoveryHint}</p>
                     )}
@@ -911,6 +964,48 @@ export function AgentSettingsView({
                         </button>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* Discovered Model Catalogue (Available & Unavailable) */}
+                {activeConn?.discoveredModelsMeta && activeConn.discoveredModelsMeta.length > 0 && (
+                  <div className="rounded-lg border border-border bg-background/60 overflow-hidden">
+                    <div className="px-3 py-1.5 border-b border-border text-[11px] font-semibold text-foreground flex items-center justify-between">
+                      <span>Discovered Model Catalogue ({activeConn.availableModels.length} authorized)</span>
+                      <span className="text-[10px] text-muted-foreground font-normal">
+                        {activeConn.authMethod === 'api_key' ? 'API Key Route' : 'Google OAuth Route'}
+                      </span>
+                    </div>
+                    <div className="max-h-40 overflow-y-auto divide-y divide-border/50 text-[11px]">
+                      {activeConn.discoveredModelsMeta.slice(0, 12).map((m) => (
+                        <div key={m.id} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-medium text-foreground truncate">
+                              {m.displayName} <span className="font-mono text-[10px] text-muted-foreground">({m.id})</span>
+                            </div>
+                            {(m.description || m.unavailableReason) && (
+                              <div className="text-[10px] text-muted-foreground truncate">
+                                {m.unavailableReason || m.description}
+                              </div>
+                            )}
+                          </div>
+                          <span
+                            className={cn(
+                              'px-1.5 py-0.5 rounded border text-[9px] shrink-0 font-medium',
+                              m.available
+                                ? 'border-emerald-800/60 bg-emerald-950/50 text-emerald-300'
+                                : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                            )}
+                          >
+                            {m.available
+                              ? m.inputTokenLimit
+                                ? `${Math.round(m.inputTokenLimit / 1000)}k ctx`
+                                : 'Available'
+                              : 'Unavailable'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 

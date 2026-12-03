@@ -3,8 +3,11 @@ import * as crypto from 'crypto';
 import { shell } from 'electron';
 import type {
   CloudProviderId,
+  DiscoveredModelMetadata,
+  GoogleCloudProjectInfo,
   ProviderAuthMethod,
   ProviderConnectionInfo,
+  ProviderUsageSummary,
   SubscriptionOrigin,
 } from '@ag/protocol';
 import { WindowService } from '../WindowService';
@@ -14,7 +17,7 @@ import {
   resolveGoogleSubscriptionEntitlement,
   resolveOpenAISubscriptionEntitlement,
 } from './ProviderSubscriptionMatrix';
-import { CODE_ASSIST_DEFAULT_MODELS, discoverGeminiModels } from './providerModelDiscovery';
+import { discoverGeminiModels, discoverGoogleCloudProjects } from './providerModelDiscovery';
 
 export interface ProviderOAuthConnectOptions {
   providerType: CloudProviderId;
@@ -686,10 +689,10 @@ export class ProviderAccountOAuthService {
         subscription,
         availableModels: [],
         error: gatewayUrl && !gatewayAccessToken
-          ? 'Sign in to your Gravitron account to connect Google AI via the hosted OAuth broker, or configure a Gemini Developer API key.'
+          ? 'Sign in to your Gravitron account to connect Google via the hosted OAuth broker, or configure a Gemini API key.'
           : 'No Google AI OAuth Client ID (GOOGLE_AI_OAUTH_CLIENT_ID) or Gateway OAuth broker is configured.',
         recoveryHint:
-          'Sign in with Gravitron to unlock one-click Google AI Free Tier OAuth, or connect a Gemini Developer API key from Google AI Studio.',
+          'Sign in with Gravitron (or set GOOGLE_AI_OAUTH_CLIENT_ID) to authenticate Google OAuth, or enter a Gemini API key from Google AI Studio.',
       });
     }
 
@@ -904,116 +907,42 @@ export class ProviderAccountOAuthService {
 
       const normRawPlan = (rawPlan || '').trim().toLowerCase();
       const explicitConsumerBlocked = [
+        'google_ai_free',
+        'google_ai_plus',
         'google_ai_pro',
         'one_ai_pro',
         'jio_google_ai_pro',
         'google_ai_ultra',
-        'google_ai_plus',
       ].some((p) => normRawPlan === p || normRawPlan.includes(p));
 
-      let hasProjectLicense = false;
-      let hasFreeCodeAssistTier = false;
+      let hasOAuthProjectAccess = false;
       let resolvedProjectId = options.projectId?.trim() || undefined;
+      let eligibleProjects: GoogleCloudProjectInfo[] = [];
       let discoveredDevModels: string[] = [];
-      let codeAssistError: string | undefined;
+      let discoveredModelsMeta: DiscoveredModelMetadata[] | undefined;
+      let discoveryError: string | undefined;
 
-      const allowCodeAssistProbe =
+      const allowOfficialProjectDiscovery =
         !explicitConsumerBlocked ||
         options.authMethod === 'google_cloud_adc' ||
         Boolean(options.projectId?.trim());
 
-      const shouldHitCloudEndpoints =
-        allowCodeAssistProbe &&
-        (!options.discoveryUrl || Boolean(options.apiBaseUrl) || Boolean(options.modelsBaseUrl));
+      const isLiveGoogleEndpoints =
+        !options.discoveryUrl || Boolean(options.apiBaseUrl) || Boolean(options.modelsBaseUrl);
 
-      if (shouldHitCloudEndpoints) {
-        const caBase = (options.apiBaseUrl || 'https://cloudcode-pa.googleapis.com').replace(/\/+$/, '');
-        try {
-          const loadBody: Record<string, any> = {
-            metadata: {
-              ideType: 'IDE_UNSPECIFIED',
-              pluginType: 'GEMINI',
-              platform: 'PLATFORM_UNSPECIFIED',
-            },
-          };
-          if (resolvedProjectId) {
-            loadBody.cloudaicompanionProject = resolvedProjectId;
+      if (allowOfficialProjectDiscovery && isLiveGoogleEndpoints) {
+        if (!options.discoveryUrl) {
+          eligibleProjects = await discoverGoogleCloudProjects(accessToken);
+          if (!resolvedProjectId && eligibleProjects.length > 0) {
+            const preferred =
+              eligibleProjects.find((p) => p.geminiApiEnabled) ||
+              eligibleProjects.find((p) => p.vertexAiEnabled) ||
+              eligibleProjects[0];
+            resolvedProjectId = preferred?.projectId;
           }
-
-          const caRes = await fetch(`${caBase}/v1internal:loadCodeAssist`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(loadBody),
-          });
-          if (caRes.ok) {
-            const caBody = (await caRes.json().catch(() => ({}))) as any;
-            let tierId = String(caBody?.currentTier?.id || caBody?.paidTier?.id || '').toLowerCase();
-            const returnedProject =
-              typeof caBody?.cloudaicompanionProject === 'string'
-                ? caBody.cloudaicompanionProject
-                : caBody?.cloudaicompanionProject?.id;
-            if (returnedProject && !resolvedProjectId) {
-              resolvedProjectId = returnedProject;
-            }
-
-            // Auto-onboard free Code Assist tier when no currentTier is active yet
-            if (!tierId && Array.isArray(caBody?.allowedTiers) && caBody.allowedTiers.length > 0) {
-              const preferredTier =
-                caBody.allowedTiers.find((t: any) => String(t?.id || '').toLowerCase().includes('free')) ||
-                caBody.allowedTiers.find((t: any) => Boolean(t?.isDefault)) ||
-                caBody.allowedTiers[0];
-              if (preferredTier?.id) {
-                try {
-                  const onboardRes = await fetch(`${caBase}/v1internal:onboardUser`, {
-                    method: 'POST',
-                    headers: {
-                      Authorization: `Bearer ${accessToken}`,
-                      'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                      tierId: preferredTier.id,
-                      ...(resolvedProjectId ? { cloudaicompanionProject: resolvedProjectId } : {}),
-                      metadata: {
-                        ideType: 'IDE_UNSPECIFIED',
-                        pluginType: 'GEMINI',
-                        platform: 'PLATFORM_UNSPECIFIED',
-                      },
-                    }),
-                  });
-                  if (onboardRes.ok) {
-                    const onboardBody = (await onboardRes.json().catch(() => ({}))) as any;
-                    tierId = String(preferredTier.id).toLowerCase();
-                    const onboardedProj =
-                      onboardBody?.response?.cloudaicompanionProject?.id ||
-                      (typeof onboardBody?.response?.cloudaicompanionProject === 'string'
-                        ? onboardBody.response.cloudaicompanionProject
-                        : undefined);
-                    if (onboardedProj) {
-                      resolvedProjectId = onboardedProj;
-                    }
-                  }
-                } catch {
-                  // Continue gracefully to Developer API probe
-                }
-              }
-            }
-
-            if (tierId && !tierId.includes('free')) {
-              hasProjectLicense = true;
-            } else if (tierId && tierId.includes('free')) {
-              hasFreeCodeAssistTier = true;
-            }
-          } else {
-            codeAssistError = `Google Cloud Code Assist check returned HTTP ${caRes.status}.`;
-          }
-        } catch (caErr: any) {
-          codeAssistError = `Unable to reach Google Cloud Code Assist: ${caErr?.message || caErr}`;
         }
 
-        // Probe live authorized models for the connected Google account
+        // Probe official Gemini API (/v1beta/models) using OAuth Bearer + x-goog-user-project
         try {
           const modelProbe = await discoverGeminiModels({
             accessToken,
@@ -1021,58 +950,68 @@ export class ProviderAccountOAuthService {
             baseURL: options.modelsBaseUrl || options.apiBaseUrl,
           });
           if (modelProbe.ok && modelProbe.models.length > 0) {
+            hasOAuthProjectAccess = true;
             discoveredDevModels = modelProbe.models;
+            discoveredModelsMeta = modelProbe.modelsMeta;
+          } else if (!modelProbe.ok) {
+            discoveryError =
+              modelProbe.status === 403
+                ? `Google Cloud project${resolvedProjectId ? ` '${resolvedProjectId}'` : ''} does not have the Generative Language API (generativelanguage.googleapis.com) enabled or lacks permission (HTTP 403).`
+                : `Gemini API model discovery returned HTTP ${modelProbe.status}.`;
+          } else {
+            discoveryError = 'Google OAuth succeeded, but no chat-capable Gemini models were available.';
           }
-        } catch {
-          // Non-fatal: Code Assist free/paid tiers still provide curated coding models
+        } catch (err: any) {
+          discoveryError = `Unable to reach generativelanguage.googleapis.com: ${err?.message || err}`;
         }
       }
 
-      const effectiveRawPlan = hasProjectLicense
-        ? 'gemini_code_assist'
-        : hasFreeCodeAssistTier
-          ? 'gemini_code_assist_free'
-          : discoveredDevModels.length > 0
-            ? 'gemini_developer_api'
-            : rawPlan;
+      const effectiveRawPlan = hasOAuthProjectAccess ? 'gemini_oauth_project' : rawPlan || 'google_ai_unknown';
 
       const subscription = resolveGoogleSubscriptionEntitlement({
         rawPlan: effectiveRawPlan,
-        origin,
+        origin: hasOAuthProjectAccess ? (hostedDomain ? 'workspace_org' : 'developer_platform') : origin,
         active,
         expiresAt: expiresAtStr,
-        hasProjectLicense,
-        hasFreeCodeAssistTier,
+        hasOAuthProjectAccess,
+        projectId: resolvedProjectId,
       });
 
-      const availableModels = subscription.thirdPartyExecutionPermitted
-        ? discoveredDevModels.length > 0
-          ? discoveredDevModels
-          : CODE_ASSIST_DEFAULT_MODELS
-        : [];
-
       const expiresAt = typeof expiresIn === 'number' ? Date.now() + expiresIn * 1000 : undefined;
+      const usage: ProviderUsageSummary = hasOAuthProjectAccess
+        ? {
+            summaryText: resolvedProjectId
+              ? `Project-scoped OAuth quotas apply to '${resolvedProjectId}' (remaining credit/RPM not exposed by v1beta/models).`
+              : 'OAuth quotas enforced per request (remaining quota not exposed by v1beta/models).',
+            source: 'unavailable',
+          }
+        : {
+            summaryText:
+              'Google does not expose consumer AI plan quotas via public OAuth.',
+            source: 'unavailable',
+          };
 
       return this.credentialStore.saveOAuthConnection({
         providerType: 'gemini',
         status: subscription.thirdPartyExecutionPermitted ? 'connected' : 'unsupported_subscription_auth',
-        authMethod: resolvedAuthMethod,
+        authMethod: resolvedProjectId ? 'google_cloud_adc' : 'google_ai_oauth',
         accessLayer: subscription.executionRoute,
         accountIdentity: email || 'Google Account Authenticated',
         organizationName: hostedDomain,
         projectId: resolvedProjectId,
+        eligibleProjects: eligibleProjects.length > 0 ? eligibleProjects : undefined,
         subscription,
-        availableModels,
+        availableModels: subscription.thirdPartyExecutionPermitted ? discoveredDevModels : [],
+        discoveredModelsMeta,
+        usage,
         accessToken: subscription.thirdPartyExecutionPermitted ? accessToken : undefined,
         refreshToken: subscription.thirdPartyExecutionPermitted ? refreshToken : undefined,
         expiresAt: subscription.thirdPartyExecutionPermitted ? expiresAt : undefined,
-        baseURL:
-          options.modelsBaseUrl ||
-          (options.apiBaseUrl && !hasProjectLicense && !hasFreeCodeAssistTier ? options.apiBaseUrl : undefined),
-        error: subscription.thirdPartyExecutionPermitted ? undefined : codeAssistError || subscription.explanation,
+        baseURL: options.modelsBaseUrl || options.apiBaseUrl,
+        error: subscription.thirdPartyExecutionPermitted ? undefined : discoveryError || subscription.explanation,
         recoveryHint: subscription.thirdPartyExecutionPermitted
           ? undefined
-          : 'To execute Gemini requests inside Gravitron IDE without an enterprise project, sign in to an eligible individual Google account or add a Gemini Developer API key from Google AI Studio.',
+          : 'Enable generativelanguage.googleapis.com on a Google Cloud project (where Google AI Pro/Ultra monthly Cloud credits apply) and click Refresh Models, or enter an optional Gemini API key.',
       });
     } catch (err: any) {
       return this.credentialStore.saveOAuthConnection({

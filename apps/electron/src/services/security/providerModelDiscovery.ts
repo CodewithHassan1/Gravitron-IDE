@@ -1,15 +1,14 @@
-import type { CloudProviderId } from '@ag/protocol';
-
-export const CODE_ASSIST_DEFAULT_MODELS: string[] = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.5-flash-lite',
-];
+import type {
+  CloudProviderId,
+  DiscoveredModelMetadata,
+  GoogleCloudProjectInfo,
+} from '@ag/protocol';
 
 export interface ModelDiscoveryResult {
   ok: boolean;
   status: number;
   models: string[];
+  modelsMeta?: DiscoveredModelMetadata[];
   errorBody?: string;
 }
 
@@ -36,6 +35,80 @@ export function sortDiscoveredModels(models: string[], providerType: CloudProvid
     });
   }
   return unique.sort();
+}
+
+/**
+ * Discovers active Google Cloud projects accessible to the authenticated user
+ * via the official public Cloud Resource Manager and Service Usage APIs.
+ */
+export async function discoverGoogleCloudProjects(
+  accessToken: string,
+  signal?: AbortSignal
+): Promise<GoogleCloudProjectInfo[]> {
+  try {
+    const crmRes = await fetch(
+      'https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState%3AACTIVE&pageSize=12',
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal,
+      }
+    );
+    if (!crmRes.ok) {
+      return [];
+    }
+    const crmJson = (await crmRes.json().catch(() => ({}))) as {
+      projects?: Array<{ projectId?: string; name?: string }>;
+    };
+    const rawProjects = (crmJson.projects || [])
+      .filter((p) => typeof p.projectId === 'string' && p.projectId.trim().length > 0)
+      .slice(0, 6);
+
+    const inspected = await Promise.all(
+      rawProjects.map(async (proj): Promise<GoogleCloudProjectInfo> => {
+        const projectId = proj.projectId!.trim();
+        let geminiApiEnabled = false;
+        let vertexAiEnabled = false;
+        try {
+          const suRes = await fetch(
+            `https://serviceusage.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/services?filter=state:ENABLED&pageSize=200`,
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              signal,
+            }
+          );
+          if (suRes.ok) {
+            const suJson = (await suRes.json().catch(() => ({}))) as {
+              services?: Array<{ config?: { name?: string }; name?: string }>;
+            };
+            for (const svc of suJson.services || []) {
+              const svcName = String(svc?.config?.name || svc?.name || '');
+              if (svcName.endsWith('generativelanguage.googleapis.com')) {
+                geminiApiEnabled = true;
+              } else if (svcName.endsWith('aiplatform.googleapis.com')) {
+                vertexAiEnabled = true;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: Service Usage API may not be enabled on that project
+        }
+        return {
+          projectId,
+          name: proj.name?.trim() || projectId,
+          geminiApiEnabled,
+          vertexAiEnabled,
+        };
+      })
+    );
+
+    return inspected.sort((a, b) => {
+      if (a.geminiApiEnabled !== b.geminiApiEnabled) return a.geminiApiEnabled ? -1 : 1;
+      if (a.vertexAiEnabled !== b.vertexAiEnabled) return a.vertexAiEnabled ? -1 : 1;
+      return a.projectId.localeCompare(b.projectId);
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function discoverGeminiModels(params: {
@@ -71,17 +144,65 @@ export async function discoverGeminiModels(params: {
   }
 
   const json = (await res.json()) as {
-    models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    models?: Array<{
+      name?: string;
+      displayName?: string;
+      description?: string;
+      inputTokenLimit?: number;
+      outputTokenLimit?: number;
+      supportedGenerationMethods?: string[];
+    }>;
   };
-  const discovered = (json.models || [])
-    .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-    .map((m) => String(m.name || '').replace(/^models\//, ''))
-    .filter((id) => id.length > 0 && !/embedding|imagen|veo|aqa/i.test(id));
+
+  const modelsMeta: DiscoveredModelMetadata[] = [];
+  const availableIds: string[] = [];
+
+  for (const m of json.models || []) {
+    const id = String(m.name || '').replace(/^models\//, '').trim();
+    if (!id) continue;
+    const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+    const supportsChat = methods.includes('generateContent');
+    const nonChatSpecialized = /embedding|imagen|veo|aqa|robotics/i.test(id);
+    const available = supportsChat && !nonChatSpecialized;
+    let unavailableReason: string | undefined;
+    if (!supportsChat) {
+      unavailableReason = methods.length
+        ? `Unsupported for chat completion (supports: ${methods.join(', ')})`
+        : 'Does not support generateContent';
+    } else if (nonChatSpecialized) {
+      unavailableReason = 'Specialized non-coding model (embedding/media)';
+    }
+
+    if (available) {
+      availableIds.push(id);
+    }
+
+    modelsMeta.push({
+      id,
+      displayName: m.displayName?.trim() || id,
+      description: m.description?.trim(),
+      inputTokenLimit: typeof m.inputTokenLimit === 'number' ? m.inputTokenLimit : undefined,
+      outputTokenLimit: typeof m.outputTokenLimit === 'number' ? m.outputTokenLimit : undefined,
+      supportedGenerationMethods: methods,
+      available,
+      unavailableReason,
+    });
+  }
+
+  const sortedAvailable = sortDiscoveredModels(availableIds, 'gemini');
+  modelsMeta.sort((a, b) => {
+    if (a.available !== b.available) return a.available ? -1 : 1;
+    const idxA = sortedAvailable.indexOf(a.id);
+    const idxB = sortedAvailable.indexOf(b.id);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    return a.id.localeCompare(b.id);
+  });
 
   return {
     ok: true,
     status: res.status,
-    models: sortDiscoveredModels(discovered, 'gemini'),
+    models: sortedAvailable,
+    modelsMeta,
   };
 }
 
@@ -107,10 +228,12 @@ export async function discoverOpenAIModels(params: {
   const discovered = (json.data || [])
     .map((m) => String(m.id || ''))
     .filter((id) => /^(gpt-|o1|o3|o4|codex)/i.test(id));
+  const sorted = sortDiscoveredModels(discovered, 'openai');
   return {
     ok: true,
     status: res.status,
-    models: sortDiscoveredModels(discovered, 'openai'),
+    models: sorted,
+    modelsMeta: sorted.map((id) => ({ id, displayName: id, available: true })),
   };
 }
 
@@ -135,11 +258,21 @@ export async function discoverAnthropicModels(params: {
       errorBody: await res.text().catch(() => ''),
     };
   }
-  const json = (await res.json()) as { data?: Array<{ id?: string }> };
-  const discovered = (json.data || []).map((m) => String(m.id || '')).filter((id) => id.length > 0);
+  const json = (await res.json()) as { data?: Array<{ id?: string; display_name?: string }> };
+  const rows = (json.data || []).filter((m) => typeof m.id === 'string' && m.id.trim().length > 0);
+  const discovered = rows.map((m) => String(m.id || '').trim());
+  const sorted = sortDiscoveredModels(discovered, 'anthropic');
   return {
     ok: true,
     status: res.status,
-    models: sortDiscoveredModels(discovered, 'anthropic'),
+    models: sorted,
+    modelsMeta: sorted.map((id) => {
+      const found = rows.find((r) => r.id?.trim() === id);
+      return {
+        id,
+        displayName: found?.display_name?.trim() || id,
+        available: true,
+      };
+    }),
   };
 }

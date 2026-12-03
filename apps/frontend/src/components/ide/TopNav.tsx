@@ -149,7 +149,7 @@ export function TopNav() {
       items.push({
         id: 'no-ai-provider',
         title: 'Connect an AI Account or Local Model',
-        detail: 'Sign in with Google AI (free tier) or connect OpenAI/Anthropic to run agent tasks.',
+        detail: 'Connect a Google Account (OAuth), OpenAI/Anthropic provider, or Local Offline Model to run agent tasks.',
         tone: 'info',
         actionLabel: 'Connect Provider',
         onAction: () => {

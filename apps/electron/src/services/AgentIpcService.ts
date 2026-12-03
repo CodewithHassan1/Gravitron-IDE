@@ -20,6 +20,7 @@ import {
   ResponseEnvelope,
   ProtocolVersion,
   type AccountEntitlements,
+  type CloudProviderId,
   type ConnectProviderRequestPayload,
   type DisconnectProviderRequestPayload,
   type ProviderConnectionInfo,
@@ -349,6 +350,30 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           payload: AgentProtocol.TestProviderConfigRequestPayload,
           ctx: IpcContext
         ) => {
+          if (!payload?.apiKey && payload?.providerType !== 'local') {
+            const cred = this.credentialStore.getExecutionCredential(
+              payload.providerType as CloudProviderId
+            );
+            if (cred.kind === 'oauth_bearer' && cred.needsRefresh && cred.refreshToken) {
+              try {
+                if (payload.providerType === 'openai') {
+                  await this.providerOAuthService.refreshOpenAIChatGPTToken(cred.refreshToken);
+                } else if (payload.providerType === 'gemini') {
+                  let gatewayUrl: string | undefined;
+                  try {
+                    gatewayUrl = this.getGatewayUrl();
+                  } catch {
+                    gatewayUrl = undefined;
+                  }
+                  await this.providerOAuthService.refreshGoogleOAuthToken(cred.refreshToken, {
+                    gatewayUrl,
+                  });
+                }
+              } catch {
+                // Status updated by refresh helper cleanly
+              }
+            }
+          }
           const result = await this.credentialStore.testProviderConnection(payload);
           const response: ResponseEnvelope<AgentProtocol.TestProviderConfigResponsePayload> = {
             version: ProtocolVersion.V1,
@@ -1002,7 +1027,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           }
           if (resolvedProviderType === 'gemini') {
             resolvedConfig.oauthAccessToken = bearerToken;
-            resolvedConfig.authMode = cred.executionAuthMode || 'code_assist';
+            resolvedConfig.authMode = cred.executionAuthMode || 'oauth_bearer';
             if (cred.projectId && !resolvedConfig.projectId) {
               resolvedConfig.projectId = cred.projectId;
             }

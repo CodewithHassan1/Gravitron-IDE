@@ -1838,15 +1838,15 @@ export function AIChatPanel() {
                         conn?.authMethod === 'google_ai_oauth';
                       const routeBadge =
                         conn?.status === 'connected'
-                          ? conn.subscription?.tierId === 'gemini_code_assist_free'
-                            ? 'Free Account'
-                            : isOAuthAccount
+                          ? isOAuthAccount
+                            ? conn.projectId
                               ? 'Account OAuth'
-                              : 'API Key'
+                              : 'Subscription'
+                            : 'API Key'
                           : conn?.status === 'usage_limit_reached'
                             ? 'Quota Reached'
                             : conn?.status === 'unsupported_subscription_auth'
-                              ? conn.subscription?.tierDisplayName || 'Consumer Tier'
+                              ? conn.subscription?.tierDisplayName || 'Restricted'
                               : legacyConfigured && !isBlockedStatus
                                 ? 'API Key'
                                 : 'Not connected';
@@ -1857,6 +1857,10 @@ export function AIChatPanel() {
                           : executableReady
                             ? DEFAULT_MODELS[key]
                             : [];
+                      const unavailableMeta =
+                        executableReady && conn?.discoveredModelsMeta
+                          ? conn.discoveredModelsMeta.filter((dm) => !dm.available).slice(0, 4)
+                          : [];
 
                       return (
                         <div key={key} className="space-y-0.5 pt-1 border-t border-zinc-800">
@@ -1876,32 +1880,58 @@ export function AIChatPanel() {
                             </span>
                           </div>
                           {modelsToShow.length > 0 ? (
-                            modelsToShow.map((m) => {
-                              const isSelected = selectedProvider === key && selectedModel === m;
-                              return (
-                                <button
-                                  key={m}
-                                  onClick={() => {
-                                    hasManuallySelectedModelRef.current = true;
-                                    setSelectedProvider(key);
-                                    setSelectedModel(m);
-                                    setIsModelPickerOpen(false);
-                                  }}
-                                  title={`Ready via ${routeBadge} (${conn?.subscription?.tierDisplayName || label})`}
-                                  className={cn(
-                                    'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
-                                    isSelected
-                                      ? 'bg-primary/20 text-primary font-medium'
-                                      : 'text-zinc-300 hover:bg-zinc-800'
-                                  )}
+                            <>
+                              {modelsToShow.map((m) => {
+                                const isSelected = selectedProvider === key && selectedModel === m;
+                                const meta = conn?.discoveredModelsMeta?.find((dm) => dm.id === m);
+                                const friendly = meta?.displayName || MODEL_FRIENDLY_NAMES[m] || m;
+                                return (
+                                  <button
+                                    key={m}
+                                    onClick={() => {
+                                      hasManuallySelectedModelRef.current = true;
+                                      setSelectedProvider(key);
+                                      setSelectedModel(m);
+                                      setIsModelPickerOpen(false);
+                                    }}
+                                    title={
+                                      meta?.description ||
+                                      `Ready via ${routeBadge} (${conn?.subscription?.tierDisplayName || label})`
+                                    }
+                                    className={cn(
+                                      'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
+                                      isSelected
+                                        ? 'bg-primary/20 text-primary font-medium'
+                                        : 'text-zinc-300 hover:bg-zinc-800'
+                                    )}
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="truncate">{friendly}</div>
+                                      {meta?.inputTokenLimit && (
+                                        <div className="text-[9px] text-zinc-500 truncate">
+                                          {Math.round(meta.inputTokenLimit / 1000)}k context
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span className="flex items-center space-x-1 shrink-0">
+                                      {isSelected && <Check className="w-3 h-3 text-primary" />}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                              {unavailableMeta.map((um) => (
+                                <div
+                                  key={um.id}
+                                  title={um.unavailableReason || 'Unavailable for coding agent chat'}
+                                  className="w-full text-left px-2 py-1 rounded-md text-[10px] text-zinc-600 flex items-center justify-between gap-1 cursor-not-allowed"
                                 >
-                                  <span className="truncate">{MODEL_FRIENDLY_NAMES[m] || m}</span>
-                                  <span className="flex items-center space-x-1 shrink-0">
-                                    {isSelected && <Check className="w-3 h-3 text-primary" />}
+                                  <span className="truncate">{um.displayName}</span>
+                                  <span className="text-[8px] px-1 rounded border border-zinc-800 bg-zinc-950 text-zinc-500 shrink-0">
+                                    Unavailable
                                   </span>
-                                </button>
-                              );
-                            })
+                                </div>
+                              ))}
+                            </>
                           ) : (
                             <button
                               type="button"
@@ -1913,7 +1943,7 @@ export function AIChatPanel() {
                             >
                               <span className="truncate">
                                 {conn?.status === 'unsupported_subscription_auth'
-                                  ? `${conn.subscription?.tierDisplayName || label}: Connect Code Assist or API Key`
+                                  ? `${conn.subscription?.tierDisplayName || label}: Connect GCP Project or API Key`
                                   : conn?.status === 'usage_limit_reached'
                                     ? 'Account quota exhausted — switch or use API key'
                                     : `Connect ${label} Account or API Key...`}
@@ -1959,13 +1989,11 @@ export function AIChatPanel() {
                               {selectedProvider === 'local'
                                 ? 'Local'
                                 : activeConn?.status === 'connected'
-                                  ? activeConn.subscription?.tierId === 'gemini_code_assist_free'
-                                    ? 'Free Account'
-                                    : activeConn.authMethod === 'chatgpt_oauth' ||
-                                        activeConn.authMethod === 'google_cloud_adc' ||
-                                        activeConn.authMethod === 'google_ai_oauth'
-                                      ? 'Account OAuth'
-                                      : 'API Ready'
+                                  ? activeConn.authMethod === 'chatgpt_oauth' ||
+                                      activeConn.authMethod === 'google_cloud_adc' ||
+                                      activeConn.authMethod === 'google_ai_oauth'
+                                    ? 'Account OAuth'
+                                    : 'API Ready'
                                   : ready
                                     ? 'Ready'
                                     : 'Setup needed'}

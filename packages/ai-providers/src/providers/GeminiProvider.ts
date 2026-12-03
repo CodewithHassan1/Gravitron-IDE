@@ -62,15 +62,17 @@ function cleanSchemaForGemini(schema: Record<string, any>): Record<string, any> 
 
 export class GeminiProvider implements AIProvider {
   private client: GoogleGenAI | null = null;
-  private readonly authMode: 'api_key' | 'oauth_bearer' | 'code_assist';
+  private readonly authMode: 'api_key' | 'oauth_bearer' | 'vertex_ai_oauth';
   private readonly oauthAccessToken?: string;
   private readonly projectId?: string;
+  private readonly location: string;
 
   constructor(private config: ProviderConfig) {
     const oauthToken = config.oauthAccessToken?.trim();
     this.authMode = config.authMode || (oauthToken ? 'oauth_bearer' : 'api_key');
+    this.location = config.location?.trim() || 'us-central1';
 
-    if (this.authMode === 'oauth_bearer' || this.authMode === 'code_assist') {
+    if (this.authMode === 'oauth_bearer' || this.authMode === 'vertex_ai_oauth') {
       if (!oauthToken) {
         throw new ProviderError(
           'Gemini OAuth access token is missing',
@@ -81,6 +83,14 @@ export class GeminiProvider implements AIProvider {
       }
       this.oauthAccessToken = oauthToken;
       this.projectId = config.projectId?.trim() || undefined;
+      if (this.authMode === 'vertex_ai_oauth' && !this.projectId) {
+        throw new ProviderError(
+          'Google Cloud projectId is required for Vertex AI OAuth access',
+          ProviderErrorType.InvalidRequest,
+          'gemini',
+          false
+        );
+      }
       return;
     }
 
@@ -115,9 +125,14 @@ export class GeminiProvider implements AIProvider {
   }
 
   private buildOAuthEndpoint(model: string, stream: boolean): string {
-    if (this.authMode === 'code_assist') {
-      const base = (this.config.baseURL || 'https://cloudcode-pa.googleapis.com').replace(/\/+$/, '');
-      return `${base}/v1internal:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+    if (this.authMode === 'vertex_ai_oauth') {
+      const base = (
+        this.config.baseURL || `https://${this.location}-aiplatform.googleapis.com`
+      ).replace(/\/+$/, '');
+      const project = encodeURIComponent(this.projectId!);
+      const loc = encodeURIComponent(this.location);
+      const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+      return `${base}/v1/projects/${project}/locations/${loc}/publishers/google/models/${encodeURIComponent(model)}:${method}`;
     }
     const rawBase = (this.config.baseURL || 'https://generativelanguage.googleapis.com')
       .replace(/\/+$/, '')
@@ -129,7 +144,7 @@ export class GeminiProvider implements AIProvider {
 
   private buildRestPayload(
     req: CompletionRequest,
-    model: string,
+    _model: string,
     contents: any[],
     tools: any[] | undefined,
     systemInstruction?: string
@@ -138,32 +153,15 @@ export class GeminiProvider implements AIProvider {
     if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
     if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
 
-    const innerRequest: Record<string, any> = {
+    const payload: Record<string, any> = {
       contents,
       ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
       ...(tools ? { tools } : {}),
     };
     if (systemInstruction) {
-      innerRequest.systemInstruction =
-        this.authMode === 'code_assist'
-          ? { role: 'user', parts: [{ text: systemInstruction }] }
-          : { parts: [{ text: systemInstruction }] };
+      payload.systemInstruction = { parts: [{ text: systemInstruction }] };
     }
-
-    if (this.authMode === 'code_assist') {
-      const promptId =
-        typeof globalThis.crypto?.randomUUID === 'function'
-          ? globalThis.crypto.randomUUID()
-          : `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-      return {
-        model,
-        ...(this.projectId ? { project: this.projectId } : {}),
-        user_prompt_id: promptId,
-        request: innerRequest,
-      };
-    }
-
-    return innerRequest;
+    return payload;
   }
 
   private async throwHttpError(res: Response): Promise<never> {
@@ -716,7 +714,9 @@ export class GeminiProvider implements AIProvider {
     return this.executeWithRetry(async (effectiveSignal) => {
       const embeddingModel = 'text-embedding-004';
       if (this.authMode !== 'api_key') {
-        const base = 'https://generativelanguage.googleapis.com';
+        const base = (this.config.baseURL || 'https://generativelanguage.googleapis.com')
+          .replace(/\/+$/, '')
+          .replace(/\/v1beta$/, '');
         const res = await fetch(
           `${base}/v1beta/models/${encodeURIComponent(embeddingModel)}:embedContent`,
           {
@@ -750,7 +750,9 @@ export class GeminiProvider implements AIProvider {
     return this.executeWithRetry(async (effectiveSignal) => {
       const embeddingModel = 'text-embedding-004';
       if (this.authMode !== 'api_key') {
-        const base = 'https://generativelanguage.googleapis.com';
+        const base = (this.config.baseURL || 'https://generativelanguage.googleapis.com')
+          .replace(/\/+$/, '')
+          .replace(/\/v1beta$/, '');
         const res = await fetch(
           `${base}/v1beta/models/${encodeURIComponent(embeddingModel)}:batchEmbedContents`,
           {

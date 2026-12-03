@@ -59,6 +59,25 @@ export interface ProviderUsageSummary {
   remainingRequests?: number;
   remainingTokens?: number;
   resetAt?: string;
+  source?: 'official_api' | 'unavailable';
+}
+
+export interface DiscoveredModelMetadata {
+  id: string;
+  displayName: string;
+  description?: string;
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  supportedGenerationMethods?: string[];
+  available: boolean;
+  unavailableReason?: string;
+}
+
+export interface GoogleCloudProjectInfo {
+  projectId: string;
+  name?: string;
+  geminiApiEnabled?: boolean;
+  vertexAiEnabled?: boolean;
 }
 
 export interface ProviderConnectionInfo {
@@ -75,6 +94,8 @@ export interface ProviderConnectionInfo {
   subscription?: SubscriptionEntitlementInfo;
   googleSubscriptionMatrix?: GoogleMatrixEntry[];
   availableModels: string[];
+  discoveredModelsMeta?: DiscoveredModelMetadata[];
+  eligibleProjects?: GoogleCloudProjectInfo[];
   usage?: ProviderUsageSummary;
   lastValidatedAt?: number;
   error?: string;

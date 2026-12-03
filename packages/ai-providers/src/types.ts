@@ -80,9 +80,10 @@ export interface AIProvider {
 
 export interface ProviderConfig {
   apiKey?: string;
-  authMode?: 'api_key' | 'oauth_bearer' | 'code_assist';
+  authMode?: 'api_key' | 'oauth_bearer' | 'vertex_ai_oauth';
   oauthAccessToken?: string;
   projectId?: string;
+  location?: string;
   baseURL?: string;
   organization?: string;
   timeoutMs?: number;

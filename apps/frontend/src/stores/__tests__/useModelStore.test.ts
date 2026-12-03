@@ -3,10 +3,15 @@ import { useAuthStore } from '../auth';
 import { useModelStore } from '../useModelStore';
 
 describe('useModelStore live provider model discovery and OAuth token forwarding', () => {
-  const originalAgApi = (globalThis as any).window?.agApi;
+  const hadWindow = typeof (globalThis as any).window !== 'undefined';
+  const originalWindow = (globalThis as any).window;
+  const originalAgApi = originalWindow?.agApi;
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    if (!hadWindow) {
+      vi.stubGlobal('window', {});
+    }
     useModelStore.setState({
       providerConnections: [],
       providerConnectionsLoading: false,
@@ -96,7 +101,11 @@ describe('useModelStore live provider model discovery and OAuth token forwarding
         'gemini-2.5-pro',
       ]);
     } finally {
-      (window as any).agApi = originalAgApi;
+      if (!hadWindow) {
+        vi.unstubAllGlobals();
+      } else {
+        (window as any).agApi = originalAgApi;
+      }
     }
   });
 });

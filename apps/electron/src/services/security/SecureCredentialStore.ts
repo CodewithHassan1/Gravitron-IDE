@@ -6,10 +6,13 @@ import {
   AgentProtocol,
   type CloudProviderId,
   type ConnectProviderRequestPayload,
+  type DiscoveredModelMetadata,
+  type GoogleCloudProjectInfo,
   type ProviderAccessLayer,
   type ProviderAuthMethod,
   type ProviderConnectionInfo,
   type ProviderConnectionStatus,
+  type ProviderUsageSummary,
   type SubscriptionEntitlementInfo,
 } from '@ag/protocol';
 import {
@@ -19,7 +22,6 @@ import {
 } from './ProviderSubscriptionMatrix';
 import { ProviderFactory } from '@ag/ai-providers';
 import {
-  CODE_ASSIST_DEFAULT_MODELS,
   discoverAnthropicModels,
   discoverGeminiModels,
   discoverOpenAIModels,
@@ -73,6 +75,9 @@ interface StoredConnectionMeta {
   authMethod: ProviderAuthMethod | null;
   accessLayer: ProviderAccessLayer | null;
   availableModels: string[];
+  discoveredModelsMeta?: DiscoveredModelMetadata[];
+  eligibleProjects?: GoogleCloudProjectInfo[];
+  usage?: ProviderUsageSummary;
   accountIdentity?: string;
   projectId?: string;
   organizationName?: string;
@@ -105,7 +110,7 @@ interface StoredConfigFile {
 
 const PROVIDER_POLICY_NOTES: Record<CloudProviderId, string> = {
   gemini:
-    'Google AI Pro/Ultra (including Jio partner offers) are recognized when verified, while Google restricts third-party IDE execution to Gemini Developer API keys or Google Workspace/Cloud Code Assist projects.',
+    'Google OAuth connects via official Google APIs (generativelanguage.googleapis.com with your GCP project). Google does not expose consumer Google AI Free/Plus/Pro/Ultra tiers via public third-party OAuth; optional Gemini API keys are also supported.',
   openai:
     'Supports Sign in with ChatGPT (Go, Plus, Pro, Business plan sharing) when Gravitron holds an approved OpenAI participating-app OAuth client ID (oaiapp_...), or OpenAI Platform API keys.',
   anthropic:
@@ -453,12 +458,15 @@ export class SecureCredentialStore {
     ).map((type) => {
       const def = SUPPORTED_PROVIDERS[type];
       const hasKey = Boolean(this.getApiKey(type));
+      const meta = this.connectionMeta.get(type);
+      const hasOAuth = Boolean(meta?.status === 'connected' && this.inMemoryOAuthTokens.get(type)?.accessToken);
+      const discovered = meta?.availableModels?.length ? meta.availableModels : def.supportedModels;
       return {
         type,
         name: def.name,
         defaultModel: def.defaultModel,
-        supportedModels: def.supportedModels,
-        isConfigured: hasKey,
+        supportedModels: discovered,
+        isConfigured: hasKey || hasOAuth,
       };
     });
 
@@ -513,28 +521,76 @@ export class SecureCredentialStore {
     payload: AgentProtocol.TestProviderConfigRequestPayload
   ): Promise<AgentProtocol.TestProviderConfigResponsePayload> {
     const { providerType, apiKey, model, baseURL } = payload;
-    const keyToUse = (apiKey && apiKey.trim()) || this.getApiKey(providerType);
+    const explicitKey = apiKey && apiKey.trim() ? apiKey.trim() : undefined;
     const modelToUse = model || this.getModel(providerType);
     const baseUrlToUse = (baseURL && baseURL.trim()) || this.getBaseURL(providerType);
 
-    if (!keyToUse) {
-      return {
-        success: false,
-        providerType,
-        model: modelToUse,
-        latencyMs: 0,
-        error: `No API key provided or configured for ${providerType}.`,
+    let providerConfigInput: Record<string, any> | null = null;
+    if (explicitKey) {
+      providerConfigInput = {
+        apiKey: explicitKey,
+        baseURL: baseUrlToUse,
+        timeoutMs: 15000,
+        maxRetries: 1,
+      };
+    } else if (providerType !== 'local') {
+      const cred = this.getExecutionCredential(providerType as CloudProviderId);
+      if (cred.kind === 'blocked') {
+        return {
+          success: false,
+          providerType,
+          model: modelToUse,
+          latencyMs: 0,
+          error: cred.error,
+        };
+      }
+      if (cred.kind === 'oauth_bearer') {
+        providerConfigInput =
+          providerType === 'gemini'
+            ? {
+                authMode: cred.executionAuthMode || 'oauth_bearer',
+                oauthAccessToken: cred.token,
+                projectId: cred.projectId,
+                baseURL: baseUrlToUse || cred.baseURL,
+                timeoutMs: 15000,
+                maxRetries: 1,
+              }
+            : {
+                apiKey: cred.token,
+                baseURL: baseUrlToUse || cred.baseURL,
+                timeoutMs: 15000,
+                maxRetries: 1,
+              };
+      } else {
+        providerConfigInput = {
+          apiKey: cred.token,
+          baseURL: baseUrlToUse || cred.baseURL,
+          timeoutMs: 15000,
+          maxRetries: 1,
+        };
+      }
+    } else {
+      const storedKey = this.getApiKey(providerType);
+      if (!storedKey) {
+        return {
+          success: false,
+          providerType,
+          model: modelToUse,
+          latencyMs: 0,
+          error: `No credential provided or configured for ${providerType}.`,
+        };
+      }
+      providerConfigInput = {
+        apiKey: storedKey,
+        baseURL: baseUrlToUse,
+        timeoutMs: 15000,
+        maxRetries: 1,
       };
     }
 
     const startTime = Date.now();
     try {
-      const provider = ProviderFactory.createProvider(providerType, {
-        apiKey: keyToUse,
-        baseURL: baseUrlToUse,
-        timeoutMs: 15000,
-        maxRetries: 1,
-      });
+      const provider = ProviderFactory.createProvider(providerType, providerConfigInput);
 
       const response = await provider.completeChat({
         model: modelToUse,
@@ -614,13 +670,16 @@ export class SecureCredentialStore {
         accountIdentity: meta?.accountIdentity,
         organizationName: meta?.organizationName,
         subscription: meta?.subscription,
-        keyHint: this.maskKeyHint(storedKey),
+        keyHint: authMethod === 'api_key' ? this.maskKeyHint(storedKey) : undefined,
         projectId: meta?.projectId,
+        eligibleProjects: meta?.eligibleProjects,
         availableModels: meta?.availableModels?.length
           ? meta.availableModels
           : status === 'connected'
             ? SUPPORTED_PROVIDERS[providerType].supportedModels
             : [],
+        discoveredModelsMeta: meta?.discoveredModelsMeta,
+        usage: meta?.usage,
         lastValidatedAt: meta?.lastValidatedAt,
         error: meta?.error,
         recoveryHint: meta?.recoveryHint,
@@ -740,11 +799,50 @@ export class SecureCredentialStore {
 
     if (authMethod === 'google_cloud_adc' && providerType === 'gemini') {
       const resolvedProject = projectId?.trim() || process.env.GOOGLE_CLOUD_PROJECT;
+      const existingOAuth = this.inMemoryOAuthTokens.get('gemini');
+      const existingMeta = this.connectionMeta.get('gemini');
+
+      if (existingOAuth?.accessToken && resolvedProject) {
+        const discoveryRes = await discoverGeminiModels({
+          accessToken: existingOAuth.accessToken,
+          projectId: resolvedProject,
+          baseURL: baseURL?.trim(),
+        });
+        if (discoveryRes.ok && discoveryRes.models.length > 0) {
+          const subscription = resolveGoogleSubscriptionEntitlement({
+            rawPlan: 'gemini_oauth_project',
+            origin: existingMeta?.organizationName ? 'workspace_org' : 'developer_platform',
+            active: true,
+            hasOAuthProjectAccess: true,
+            projectId: resolvedProject,
+          });
+          this.providerModels.set('gemini', discoveryRes.models[0]);
+          this.connectionMeta.set('gemini', {
+            status: 'connected',
+            authMethod: 'google_cloud_adc',
+            accessLayer: subscription.executionRoute,
+            accountIdentity: existingMeta?.accountIdentity,
+            organizationName: existingMeta?.organizationName,
+            projectId: resolvedProject,
+            eligibleProjects: existingMeta?.eligibleProjects,
+            subscription,
+            availableModels: discoveryRes.models,
+            discoveredModelsMeta: discoveryRes.modelsMeta,
+            usage: {
+              summaryText: `Project-scoped OAuth quotas apply to '${resolvedProject}' (remaining credit/RPM not exposed by v1beta/models).`,
+              source: 'unavailable',
+            },
+            lastValidatedAt: Date.now(),
+          });
+          this.saveToDisk();
+          return this.getProviderConnections().find((c) => c.providerType === 'gemini')!;
+        }
+      }
+
       const subscription = resolveGoogleSubscriptionEntitlement({
-        rawPlan: 'gemini_code_assist',
-        origin: 'workspace_org',
+        rawPlan: 'google_ai_unknown',
+        origin: 'unknown',
         active: false,
-        hasProjectLicense: false,
       });
       const meta: StoredConnectionMeta = {
         status: 'requires_attention',
@@ -752,11 +850,12 @@ export class SecureCredentialStore {
         accessLayer: 'official_third_party_subscription',
         subscription,
         projectId: resolvedProject,
+        eligibleProjects: existingMeta?.eligibleProjects,
         availableModels: [],
         lastValidatedAt: Date.now(),
         error:
-          'Google Cloud ADC / Gemini Code Assist requires an authorized Google Workspace/Cloud Code Assist project; use a Gemini Developer API key for direct desktop access.',
-        recoveryHint: 'Obtain a Gemini Developer API key from Google AI Studio or configure a licensed Code Assist GCP project.',
+          'Select "Connect Google Account" to authenticate via OAuth against an enabled Google Cloud project, or enter an optional Gemini API key.',
+        recoveryHint: 'Click "Connect Google Account" to authorize OAuth access.',
       };
       this.connectionMeta.set('gemini', meta);
       this.saveToDisk();
@@ -857,8 +956,11 @@ export class SecureCredentialStore {
     accountIdentity?: string;
     organizationName?: string;
     projectId?: string;
+    eligibleProjects?: GoogleCloudProjectInfo[];
     subscription?: SubscriptionEntitlementInfo;
     availableModels: string[];
+    discoveredModelsMeta?: DiscoveredModelMetadata[];
+    usage?: ProviderUsageSummary;
     accessToken?: string;
     refreshToken?: string;
     expiresAt?: number;
@@ -896,8 +998,11 @@ export class SecureCredentialStore {
       accountIdentity: params.accountIdentity,
       organizationName: params.organizationName,
       projectId: params.projectId,
+      eligibleProjects: params.eligibleProjects,
       subscription: params.subscription,
       availableModels: params.availableModels,
+      discoveredModelsMeta: params.discoveredModelsMeta,
+      usage: params.usage,
       lastValidatedAt: Date.now(),
       error: params.error,
       recoveryHint: params.recoveryHint,
@@ -921,7 +1026,7 @@ export class SecureCredentialStore {
         expiresAt?: number;
         authMethod: ProviderAuthMethod;
         accessLayer: ProviderAccessLayer;
-        executionAuthMode?: 'oauth_bearer' | 'code_assist';
+        executionAuthMode?: 'oauth_bearer';
         projectId?: string;
         baseURL?: string;
         needsRefresh: boolean;
@@ -977,12 +1082,8 @@ export class SecureCredentialStore {
       }
 
       const needsRefresh = Boolean(oauth.expiresAt && oauth.expiresAt <= Date.now() + 30_000);
-      const executionAuthMode: 'oauth_bearer' | 'code_assist' | undefined =
-        providerType === 'gemini'
-          ? meta?.subscription?.tierId === 'gemini_developer_api'
-            ? 'oauth_bearer'
-            : 'code_assist'
-          : undefined;
+      const executionAuthMode: 'oauth_bearer' | undefined =
+        providerType === 'gemini' ? 'oauth_bearer' : undefined;
       return {
         kind: 'oauth_bearer',
         token: oauth.accessToken,
@@ -1083,16 +1184,19 @@ export class SecureCredentialStore {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
-        let discoveryRes: { ok: boolean; status: number; models: string[]; errorBody?: string };
+        let discoveryRes: {
+          ok: boolean;
+          status: number;
+          models: string[];
+          modelsMeta?: DiscoveredModelMetadata[];
+          errorBody?: string;
+        };
         if (pt === 'gemini') {
           discoveryRes = await discoverGeminiModels({
             apiKey: cred.kind === 'api_key' ? cred.token : undefined,
             accessToken: cred.kind === 'oauth_bearer' ? cred.token : undefined,
             projectId: cred.kind === 'oauth_bearer' ? cred.projectId : meta?.projectId,
-            baseURL:
-              cred.kind === 'oauth_bearer' && cred.executionAuthMode === 'code_assist'
-                ? undefined
-                : cred.baseURL,
+            baseURL: cred.baseURL,
             signal: controller.signal,
           });
         } else if (pt === 'openai') {
@@ -1111,22 +1215,15 @@ export class SecureCredentialStore {
 
         if (discoveryRes.ok && discoveryRes.models.length > 0 && meta) {
           meta.availableModels = discoveryRes.models;
+          if (discoveryRes.modelsMeta) {
+            meta.discoveredModelsMeta = discoveryRes.modelsMeta;
+          }
           meta.lastValidatedAt = Date.now();
           meta.error = undefined;
           const currentModel = this.providerModels.get(pt);
           if (!currentModel || !discoveryRes.models.includes(currentModel)) {
             this.providerModels.set(pt, discoveryRes.models[0]);
           }
-          this.connectionMeta.set(pt, meta);
-        } else if (
-          pt === 'gemini' &&
-          cred.kind === 'oauth_bearer' &&
-          cred.executionAuthMode === 'code_assist' &&
-          meta &&
-          meta.availableModels.length === 0
-        ) {
-          meta.availableModels = [...CODE_ASSIST_DEFAULT_MODELS];
-          meta.lastValidatedAt = Date.now();
           this.connectionMeta.set(pt, meta);
         }
       } catch {
