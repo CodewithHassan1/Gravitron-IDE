@@ -1,14 +1,14 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import * as http from 'http';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { SecureCredentialStore } from '../SecureCredentialStore';
+import { afterAll,beforeAll,describe,expect,it } from 'vitest';
 import { ProviderAccountOAuthService } from '../ProviderAccountOAuthService';
 import {
-  GOOGLE_AI_ENTITLEMENT_MATRIX,
-  resolveGoogleSubscriptionEntitlement,
+GOOGLE_AI_ENTITLEMENT_MATRIX,
+resolveGoogleSubscriptionEntitlement,
 } from '../ProviderSubscriptionMatrix';
+import { SecureCredentialStore } from '../SecureCredentialStore';
 
 describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
   let server: http.Server;
@@ -196,6 +196,15 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
     });
     expect(workspaceCodeAssist.thirdPartyExecutionPermitted).toBe(true);
     expect(workspaceCodeAssist.executionRoute).toBe('official_third_party_subscription');
+
+    const proTrial = resolveGoogleSubscriptionEntitlement({
+      rawPlan: 'google_ai_pro_trial',
+      origin: 'direct',
+      active: true,
+    });
+    expect(proTrial.tierId).toBe('google_ai_pro_trial');
+    expect(proTrial.tierDisplayName).toBe('Google AI Pro (Trial)');
+    expect(proTrial.thirdPartyExecutionPermitted).toBe(false);
   });
 
   it('executes full PKCE loopback Sign in with ChatGPT OAuth, refreshes tokens, and blocks silent API fallback on 429', async () => {
@@ -578,6 +587,19 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
                   outputTokenLimit: 65536,
                   supportedGenerationMethods: ['generateContent'],
                 },
+                {
+                  name: 'models/gemini-3.5-flash-lite',
+                  displayName: 'Gemini 3.5 Flash Lite',
+                  inputTokenLimit: 1048576,
+                  outputTokenLimit: 65536,
+                  supportedGenerationMethods: ['generateContent'],
+                },
+                {
+                  name: 'models/lyria-3.5',
+                  displayName: 'Lyria 3.5',
+                  description: 'Music Generation model',
+                  supportedGenerationMethods: ['generateContent'],
+                },
               ],
             })
           );
@@ -585,6 +607,84 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
         }
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'No GCP Gemini API project quota attached' } }));
+        return;
+      }
+
+      if (reqUrl.pathname === '/v1beta1/projects/gcp-gemini-proj-1/services/generativelanguage.googleapis.com/consumerQuotaMetrics') {
+        expect(req.headers.authorization).toBe('Bearer google-broker-access-1');
+        const pageToken = reqUrl.searchParams.get('pageToken');
+        if (!pageToken) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              metrics: [
+                {
+                  metric: 'generativelanguage.googleapis.com/bidi_generate_content_paid_tier_3_sessions',
+                  displayName: 'Bidi generate content sessions',
+                  unit: '1/10min/{project}',
+                  consumerQuotaLimits: [
+                    { unit: '1/10min/{project}', quotaBuckets: [{ effectiveLimit: '1000' }] },
+                  ],
+                },
+                {
+                  metric: 'generativelanguage.googleapis.com/create_decision_free_tier_requests',
+                  displayName: 'Create decision requests',
+                  unit: '1/min/{project}',
+                  consumerQuotaLimits: [
+                    { unit: '1/min/{project}', quotaBuckets: [{ effectiveLimit: '15' }] },
+                  ],
+                },
+              ],
+              nextPageToken: 'page-2',
+            })
+          );
+          return;
+        }
+        if (pageToken === 'page-2') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              metrics: [
+                {
+                  metric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                  displayName: 'Generate content requests per model (free tier)',
+                  unit: '1/min/{project}',
+                  consumerQuotaLimits: [
+                    {
+                      name: 'projects/gcp-gemini-proj-1/services/generativelanguage.googleapis.com/consumerQuotaMetrics/requests/limits/%2Fmin%2Fproject',
+                      unit: '1/min/{project}',
+                      quotaBuckets: [{ effectiveLimit: '60', defaultLimit: '60' }],
+                    },
+                  ],
+                },
+              ],
+              nextPageToken: 'page-3',
+            })
+          );
+          return;
+        }
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Transient page-3 failure' } }));
+        return;
+      }
+
+      if (reqUrl.pathname === '/v3/projects/gcp-gemini-proj-1/timeSeries') {
+        expect(req.headers.authorization).toBe('Bearer google-broker-access-1');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            timeSeries: [
+              {
+                metric: {
+                  labels: {
+                    quota_metric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                  },
+                },
+                points: [{ value: { int64Value: '12' } }],
+              },
+            ],
+          })
+        );
         return;
       }
 
@@ -667,7 +767,33 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
       expect(connected.projectId).toBe('gcp-gemini-proj-1');
       expect(connected.subscription?.tierId).toBe('gemini_oauth_project');
       expect(connected.subscription?.thirdPartyExecutionPermitted).toBe(true);
-      expect(connected.availableModels).toEqual(['gemini-2.5-flash', 'gemini-2.5-pro']);
+      expect(connected.availableModels).toEqual([
+        'gemini-3.5-flash-lite',
+        'gemini-2.5-flash',
+        'gemini-2.5-pro',
+      ]);
+      expect(connected.discoveredModelsMeta?.find((m) => m.id === 'lyria-3.5')?.available).toBe(false);
+      expect(connected.verificationState?.accountAuthenticated).toBe(true);
+      expect(connected.verificationState?.gcpProjectVerified).toBe(true);
+      expect(connected.verificationState?.modelAccessStatus).toBe('verified');
+      expect(connected.verificationState?.quotaStatus).toBe('retrieved');
+      expect(connected.usage?.syncStatus).toBe('retrieved');
+      expect(connected.usage?.remainingRequests).toBe(48);
+      expect(connected.usage?.quotaGroups).toHaveLength(1);
+      expect(connected.usage?.quotaGroups?.[0]).toMatchObject({
+        metric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+        limit: 60,
+        used: 12,
+        remaining: 48,
+        remainingPercent: 80,
+        modelIds: undefined,
+      });
+      expect(connected.usage?.fiveHourWindowStatus).toContain('Not exposed');
+
+      // Validate strict model execution gate: restricted/unlisted/media models must be rejected
+      expect(store.validateModelExecution('gemini', 'gemini-3.5-flash-lite').allowed).toBe(true);
+      expect(store.validateModelExecution('gemini', 'lyria-3.5').allowed).toBe(false);
+      expect(store.validateModelExecution('gemini', 'gemini-4-hydrogen').allowed).toBe(false);
 
       const cred = store.getExecutionCredential('gemini');
       expect(cred.kind).toBe('oauth_bearer');
@@ -690,6 +816,26 @@ describe('Provider Connections, Isolation & Real Endpoint Validation', () => {
       });
       expect(gatewayRefreshCount).toBe(1);
       expect(refreshed.accessToken).toBe('google-broker-access-2');
+
+      // Runtime 429 quota exhaustion marks model exhausted WITHOUT clearing quotaGroups/modelsMeta or falling back to API billing
+      const futureReset = new Date(Date.now() + 60_000).toISOString();
+      const afterExhaust = store.markModelQuotaExhausted('gemini', 'gemini-2.5-pro', {
+        reason: 'RESOURCE_EXHAUSTED on gemini-2.5-pro',
+        resetAt: futureReset,
+        metric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+        markProviderLimit: true,
+      });
+      expect(afterExhaust.status).toBe('usage_limit_reached');
+      expect(afterExhaust.discoveredModelsMeta?.find((m) => m.id === 'gemini-2.5-pro')?.quotaExhausted).toBe(true);
+      expect(afterExhaust.usage?.quotaGroups?.[0].exhausted).toBe(true);
+      expect(store.validateModelExecution('gemini', 'gemini-2.5-pro').allowed).toBe(false);
+      expect(store.getExecutionCredential('gemini').kind).toBe('blocked');
+
+      // Account switch isolates credentials cleanly across signed-in users
+      store.setActiveUserId('second-user-id');
+      expect(store.getProviderConnections().every((c) => c.status === 'not_connected')).toBe(true);
+      store.setActiveUserId(null);
+      expect(store.getProviderConnections().find((c) => c.providerType === 'gemini')?.status).toBe('usage_limit_reached');
 
       // Disconnect clears all stored OAuth + API credentials cleanly
       store.disconnectProvider('gemini');

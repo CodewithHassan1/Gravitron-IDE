@@ -1,8 +1,8 @@
 import type {
-  GoogleMatrixEntry,
-  ProviderAccessLayer,
-  SubscriptionEntitlementInfo,
-  SubscriptionOrigin,
+GoogleMatrixEntry,
+ProviderAccessLayer,
+SubscriptionEntitlementInfo,
+SubscriptionOrigin,
 } from '@ag/protocol';
 
 export const GOOGLE_AI_ENTITLEMENT_MATRIX: GoogleMatrixEntry[] = [
@@ -26,8 +26,15 @@ export const GOOGLE_AI_ENTITLEMENT_MATRIX: GoogleMatrixEntry[] = [
     supportedRoute: 'Consumer Google surfaces only; third-party IDEs use an enabled GCP project (OAuth) or Gemini API Key',
   },
   {
+    id: 'google_ai_pro_trial',
+    label: 'Google AI Pro Trial / Promotional',
+    thirdPartyPermitted: false,
+    supportedRoute:
+      'Trial consumer surfaces only (lower model/quota scope than paid Pro); third-party IDEs require an enabled GCP project or Gemini API Key',
+  },
+  {
     id: 'google_ai_pro',
-    label: 'Google AI Pro (Direct or Partner Offer e.g. Jio)',
+    label: 'Google AI Pro (Paid Direct or Partner Offer e.g. Jio)',
     thirdPartyPermitted: false,
     supportedRoute:
       'Consumer surfaces only; apply monthly Google Cloud credits to a GCP project with Gemini API / Vertex AI enabled, or use an API Key',
@@ -89,8 +96,8 @@ export function resolveGoogleSubscriptionEntitlement(params: {
     return {
       tierId: 'gemini_oauth_project',
       tierDisplayName: params.projectId
-        ? `Google Account OAuth (Project: ${params.projectId})`
-        : 'Google Account OAuth (GCP Gemini API)',
+        ? `Google Cloud Project OAuth (${params.projectId})`
+        : 'Google Cloud Project OAuth (Gemini API)',
       origin: resolvedOrigin,
       originLabel: ORIGIN_LABELS[resolvedOrigin],
       active,
@@ -98,7 +105,28 @@ export function resolveGoogleSubscriptionEntitlement(params: {
       thirdPartyExecutionPermitted: active,
       executionRoute: 'official_third_party_subscription',
       explanation:
-        'Authorized via official Google OAuth 2.0 against your Google Cloud Generative Language API project (no separate Gemini API key required).',
+        'Authorized via official Google OAuth 2.0 against your Google Cloud Generative Language API project (no separate Gemini API key required). Consumer Google AI subscription tiers remain unverified by Google OAuth.',
+    };
+  }
+
+  // Distinguish Pro trial / promotional plans separately from paid Google AI Pro.
+  if (
+    normalizedPlan === 'google_ai_pro_trial' ||
+    normalizedPlan === 'pro_trial' ||
+    (normalizedPlan.includes('pro') && normalizedPlan.includes('trial'))
+  ) {
+    return {
+      tierId: 'google_ai_pro_trial',
+      tierDisplayName: 'Google AI Pro (Trial)',
+      origin,
+      originLabel: ORIGIN_LABELS[origin],
+      active,
+      expiresAt: params.expiresAt,
+      thirdPartyExecutionPermitted: false,
+      executionRoute: 'consumer_subscription',
+      explanation: active
+        ? `Google AI Pro Trial (${ORIGIN_LABELS[origin]}) applies only to first-party Google apps with trial limits and differs from paid Google AI Pro. Third-party IDEs require an enabled GCP project (OAuth) or a Gemini API key.`
+        : `Google AI Pro Trial (${ORIGIN_LABELS[origin]}) has expired or is inactive.`,
     };
   }
 

@@ -17,7 +17,11 @@ import {
   resolveGoogleSubscriptionEntitlement,
   resolveOpenAISubscriptionEntitlement,
 } from './ProviderSubscriptionMatrix';
-import { discoverGeminiModels, discoverGoogleCloudProjects } from './providerModelDiscovery';
+import {
+  discoverGeminiModels,
+  discoverGoogleCloudProjects,
+  discoverGoogleQuotaAndUsage,
+} from './providerModelDiscovery';
 
 export interface ProviderOAuthConnectOptions {
   providerType: CloudProviderId;
@@ -25,6 +29,7 @@ export interface ProviderOAuthConnectOptions {
   projectId?: string;
   gatewayUrl?: string;
   gatewayAccessToken?: string;
+  loginHint?: string;
   timeoutMs?: number;
   // Optional overrides primarily used by integration/unit tests
   clientId?: string;
@@ -162,8 +167,17 @@ export class ProviderAccountOAuthService {
       effectiveRedirectUri?: string;
     }>;
     openExternal?: (url: string) => Promise<void>;
+    loopbackStyle?: 'ip_callback' | 'localhost_root';
   }): Promise<LoopbackAuthCallbackResult> {
     this.cancelActiveFlow('Superseded by a new provider connection attempt.');
+    const useLocalhostRoot = params.loopbackStyle === 'localhost_root';
+    const loopbackHost = useLocalhostRoot ? 'localhost' : '127.0.0.1';
+    const buildRedirectUri = (listenPort: number) =>
+      listenPort > 0
+        ? useLocalhostRoot
+          ? `http://localhost:${listenPort}`
+          : `http://127.0.0.1:${listenPort}/callback`
+        : '';
 
     return await new Promise<LoopbackAuthCallbackResult>((resolve) => {
       let settled = false;
@@ -172,8 +186,8 @@ export class ProviderAccountOAuthService {
       let activeEffectiveRedirectUri = '';
 
       const server = http.createServer((req, res) => {
-        const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-        if (reqUrl.pathname !== '/callback') {
+        const reqUrl = new URL(req.url || '/', `http://${loopbackHost}:${port}`);
+        if (reqUrl.pathname !== '/callback' && reqUrl.pathname !== '/') {
           res.writeHead(404, { 'Content-Type': 'text/plain' });
           res.end('Not found');
           return;
@@ -183,7 +197,7 @@ export class ProviderAccountOAuthService {
         const errorDescription = reqUrl.searchParams.get('error_description') || undefined;
         const code = reqUrl.searchParams.get('code') || undefined;
         const state = reqUrl.searchParams.get('state') || undefined;
-        const redirectUri = `http://127.0.0.1:${port}/callback`;
+        const redirectUri = buildRedirectUri(port);
 
         if (oauthError) {
           const cancelled = oauthError === 'access_denied';
@@ -233,8 +247,8 @@ export class ProviderAccountOAuthService {
 
       const timer = setTimeout(() => {
         finish({
-          redirectUri: `http://127.0.0.1:${port}/callback`,
-          effectiveRedirectUri: activeEffectiveRedirectUri || `http://127.0.0.1:${port}/callback`,
+          redirectUri: buildRedirectUri(port),
+          effectiveRedirectUri: activeEffectiveRedirectUri || buildRedirectUri(port),
           error: `${params.providerLabel} browser sign-in timed out. Please try again.`,
           cancelled: true,
         });
@@ -259,8 +273,8 @@ export class ProviderAccountOAuthService {
         providerType: params.providerType,
         cancel: (reason: string) =>
           finish({
-            redirectUri: `http://127.0.0.1:${port}/callback`,
-            effectiveRedirectUri: activeEffectiveRedirectUri || `http://127.0.0.1:${port}/callback`,
+            redirectUri: buildRedirectUri(port),
+            effectiveRedirectUri: activeEffectiveRedirectUri || buildRedirectUri(port),
             error: reason,
             cancelled: true,
           }),
@@ -273,14 +287,14 @@ export class ProviderAccountOAuthService {
         });
       });
 
-      server.listen(0, '127.0.0.1', async () => {
+      server.listen(0, loopbackHost, async () => {
         const addr = server.address();
         if (!addr || typeof addr === 'string') {
           finish({ redirectUri: '', error: 'Failed to bind loopback callback port.' });
           return;
         }
         port = addr.port;
-        const redirectUri = `http://127.0.0.1:${port}/callback`;
+        const redirectUri = buildRedirectUri(port);
 
         let authUrl = '';
         try {
@@ -648,15 +662,55 @@ export class ProviderAccountOAuthService {
       .replace(/\/+$/, '');
   }
 
+  private persistOrPreserveGoogleFailure(params: {
+    status: ProviderConnectionInfo['status'];
+    authMethod: ProviderAuthMethod;
+    error: string;
+    recoveryHint: string;
+  }): ProviderConnectionInfo {
+    if (this.credentialStore.hasActiveOrStoredCredential('gemini')) {
+      const preserved = this.credentialStore
+        .getProviderConnections()
+        .find((c) => c.providerType === 'gemini');
+      return {
+        providerType: 'gemini',
+        displayName: preserved?.displayName || 'Google Gemini',
+        status: params.status,
+        authMethod: preserved?.authMethod || params.authMethod,
+        accessLayer: preserved?.accessLayer || 'identity_auth',
+        supportedAuthMethods: preserved?.supportedAuthMethods || ['google_ai_oauth', 'google_cloud_adc', 'api_key'],
+        accountIdentity: preserved?.accountIdentity,
+        projectId: preserved?.projectId,
+        eligibleProjects: preserved?.eligibleProjects,
+        connectedAccounts: preserved?.connectedAccounts,
+        availableModels: preserved?.availableModels || [],
+        policyNote: preserved?.policyNote || '',
+        lastValidatedAt: Date.now(),
+        error: params.error,
+        recoveryHint: params.recoveryHint,
+      };
+    }
+    return this.credentialStore.saveOAuthConnection({
+      providerType: 'gemini',
+      status: params.status,
+      authMethod: params.authMethod,
+      accessLayer: 'identity_auth',
+      availableModels: [],
+      error: params.error,
+      recoveryHint: params.recoveryHint,
+    });
+  }
+
   public async connectGoogleAI(
     options: ProviderOAuthConnectOptions
   ): Promise<ProviderConnectionInfo> {
-    const directClientId = (options.clientId || process.env.GOOGLE_AI_OAUTH_CLIENT_ID || '').trim();
+    const explicitClientId = options.clientId?.trim() || '';
+    const directClientId = (explicitClientId || process.env.GOOGLE_AI_OAUTH_CLIENT_ID || '').trim();
     const gatewayUrl = this.resolveGatewayUrl(options.gatewayUrl);
     const gatewayAccessToken = options.gatewayAccessToken?.trim();
 
     let brokerConfigured = false;
-    if (!directClientId && gatewayUrl && gatewayAccessToken) {
+    if (!explicitClientId && !options.discoveryUrl && gatewayUrl && gatewayAccessToken) {
       try {
         const cfgRes = await fetch(`${gatewayUrl}/api/v1/auth/google/ai/config`, {
           headers: { Authorization: `Bearer ${gatewayAccessToken}` },
@@ -670,7 +724,9 @@ export class ProviderAccountOAuthService {
       }
     }
 
-    const useGatewayBroker = Boolean(!directClientId && brokerConfigured && gatewayUrl && gatewayAccessToken);
+    const useGatewayBroker = Boolean(
+      !explicitClientId && !options.discoveryUrl && brokerConfigured && gatewayUrl && gatewayAccessToken
+    );
     const resolvedAuthMethod: ProviderAuthMethod =
       options.authMethod === 'google_cloud_adc' ? 'google_cloud_adc' : 'google_ai_oauth';
 
@@ -680,6 +736,18 @@ export class ProviderAccountOAuthService {
         origin: options.partnerHint || (options.planHint ? 'direct' : 'unknown'),
         hasProjectLicense: Boolean(options.projectId?.trim()),
       });
+      if (this.credentialStore.hasActiveOrStoredCredential('gemini')) {
+        return this.persistOrPreserveGoogleFailure({
+          status: 'unsupported_subscription_auth',
+          authMethod: resolvedAuthMethod,
+          error:
+            gatewayUrl && !gatewayAccessToken
+              ? 'Sign in to your Gravitron account to connect another Google account via the hosted OAuth broker.'
+              : 'No Google AI OAuth Client ID (GOOGLE_AI_OAUTH_CLIENT_ID) or Gateway OAuth broker is configured.',
+          recoveryHint:
+            'Sign in with Gravitron (or set GOOGLE_AI_OAUTH_CLIENT_ID) to authenticate Google OAuth.',
+        });
+      }
       return this.credentialStore.saveOAuthConnection({
         providerType: 'gemini',
         status: 'unsupported_subscription_auth',
@@ -725,12 +793,9 @@ export class ProviderAccountOAuthService {
           throw new Error('Google OIDC discovery incomplete.');
         }
       } catch (err: any) {
-        return this.credentialStore.saveOAuthConnection({
-          providerType: 'gemini',
+        return this.persistOrPreserveGoogleFailure({
           status: 'provider_unavailable',
           authMethod: resolvedAuthMethod,
-          accessLayer: 'identity_auth',
-          availableModels: [],
           error: `Failed to fetch Google OAuth configuration: ${err?.message || err}`,
           recoveryHint: 'Check network connectivity or connect a Gemini Developer API key.',
         });
@@ -744,6 +809,7 @@ export class ProviderAccountOAuthService {
       timeoutMs,
       expectedState: state,
       openExternal: options.openExternal,
+      loopbackStyle: useGatewayBroker ? 'ip_callback' : 'localhost_root',
       prepareAuthorization: async (loopbackUrl) => {
         if (useGatewayBroker) {
           const startRes = await fetch(`${gatewayUrl}/api/v1/auth/google/ai/start`, {
@@ -756,6 +822,7 @@ export class ProviderAccountOAuthService {
               desktopCallbackUrl: loopbackUrl,
               codeChallenge,
               scopes: googleScopes,
+              ...(options.loginHint?.trim() ? { loginHint: options.loginHint.trim() } : {}),
             }),
           });
           const startBody = (await startRes.json().catch(() => ({}))) as any;
@@ -781,6 +848,9 @@ export class ProviderAccountOAuthService {
         authUrl.searchParams.set('state', state);
         authUrl.searchParams.set('access_type', 'offline');
         authUrl.searchParams.set('prompt', 'consent select_account');
+        if (options.loginHint?.trim()) {
+          authUrl.searchParams.set('login_hint', options.loginHint.trim());
+        }
         return {
           authUrl: authUrl.toString(),
           expectedState: state,
@@ -790,12 +860,9 @@ export class ProviderAccountOAuthService {
     });
 
     if (callback.error || !callback.code) {
-      return this.credentialStore.saveOAuthConnection({
-        providerType: 'gemini',
+      return this.persistOrPreserveGoogleFailure({
         status: 'requires_attention',
         authMethod: resolvedAuthMethod,
-        accessLayer: 'identity_auth',
-        availableModels: [],
         error: callback.error || 'Google account connection did not complete.',
         recoveryHint: 'Retry connecting your Google AI account or enter a Gemini Developer API key.',
       });
@@ -824,12 +891,9 @@ export class ProviderAccountOAuthService {
         });
         const exchangeBody = (await exchangeRes.json().catch(() => ({}))) as any;
         if (!exchangeRes.ok || !exchangeBody?.accessToken) {
-          return this.credentialStore.saveOAuthConnection({
-            providerType: 'gemini',
+          return this.persistOrPreserveGoogleFailure({
             status: 'auth_expired',
             authMethod: resolvedAuthMethod,
-            accessLayer: 'identity_auth',
-            availableModels: [],
             error:
               exchangeBody?.error ||
               `Google AI token exchange via Gateway failed (HTTP ${exchangeRes.status}).`,
@@ -845,7 +909,7 @@ export class ProviderAccountOAuthService {
         const tokenBody = new URLSearchParams({
           grant_type: 'authorization_code',
           code: callback.code,
-          redirect_uri: callback.redirectUri,
+          redirect_uri: callback.effectiveRedirectUri || callback.redirectUri,
           client_id: directClientId,
           code_verifier: codeVerifier,
         });
@@ -856,12 +920,9 @@ export class ProviderAccountOAuthService {
         });
         const tokenJson = (await tokenRes.json().catch(() => ({}))) as any;
         if (!tokenRes.ok || !tokenJson?.access_token) {
-          return this.credentialStore.saveOAuthConnection({
-            providerType: 'gemini',
+          return this.persistOrPreserveGoogleFailure({
             status: 'auth_expired',
             authMethod: resolvedAuthMethod,
-            accessLayer: 'identity_auth',
-            availableModels: [],
             error:
               tokenJson?.error_description ||
               tokenJson?.error ||
@@ -978,18 +1039,29 @@ export class ProviderAccountOAuthService {
       });
 
       const expiresAt = typeof expiresIn === 'number' ? Date.now() + expiresIn * 1000 : undefined;
-      const usage: ProviderUsageSummary = hasOAuthProjectAccess
-        ? {
-            summaryText: resolvedProjectId
-              ? `Project-scoped OAuth quotas apply to '${resolvedProjectId}' (remaining credit/RPM not exposed by v1beta/models).`
-              : 'OAuth quotas enforced per request (remaining quota not exposed by v1beta/models).',
-            source: 'unavailable',
-          }
-        : {
-            summaryText:
-              'Google does not expose consumer AI plan quotas via public OAuth.',
-            source: 'unavailable',
-          };
+      const quotaBaseUrl = options.apiBaseUrl || options.modelsBaseUrl;
+      const usage: ProviderUsageSummary =
+        hasOAuthProjectAccess && resolvedProjectId
+          ? await discoverGoogleQuotaAndUsage({
+              accessToken,
+              projectId: resolvedProjectId,
+              availableModels: discoveredDevModels,
+              serviceUsageBaseUrl: quotaBaseUrl,
+              monitoringBaseUrl: quotaBaseUrl,
+            })
+          : hasOAuthProjectAccess
+            ? {
+                summaryText:
+                  'OAuth quotas enforced per request (remaining quota not exposed without a GCP project).',
+                source: 'unavailable',
+                syncStatus: 'unavailable',
+              }
+            : {
+                summaryText:
+                  'Google does not expose consumer AI plan quotas via public OAuth.',
+                source: 'unavailable',
+                syncStatus: 'unavailable',
+              };
 
       return this.credentialStore.saveOAuthConnection({
         providerType: 'gemini',
@@ -1014,12 +1086,9 @@ export class ProviderAccountOAuthService {
           : 'Enable generativelanguage.googleapis.com on a Google Cloud project (where Google AI Pro/Ultra monthly Cloud credits apply) and click Refresh Models, or enter an optional Gemini API key.',
       });
     } catch (err: any) {
-      return this.credentialStore.saveOAuthConnection({
-        providerType: 'gemini',
+      return this.persistOrPreserveGoogleFailure({
         status: 'provider_unavailable',
         authMethod: resolvedAuthMethod,
-        accessLayer: 'identity_auth',
-        availableModels: [],
         error: err?.message || 'Google account verification failed.',
         recoveryHint: 'Retry signing in or enter a Gemini Developer API key.',
       });
@@ -1035,11 +1104,12 @@ export class ProviderAccountOAuthService {
       gatewayAccessToken?: string;
     }
   ): Promise<{ accessToken: string; refreshToken?: string; expiresAt?: number }> {
-    const directClientId = (options?.clientId || process.env.GOOGLE_AI_OAUTH_CLIENT_ID || '').trim();
+    const explicitClientId = options?.clientId?.trim() || '';
+    const directClientId = (explicitClientId || process.env.GOOGLE_AI_OAUTH_CLIENT_ID || '').trim();
     const gatewayUrl = this.resolveGatewayUrl(options?.gatewayUrl);
     const gatewayAccessToken = options?.gatewayAccessToken?.trim();
 
-    if (!directClientId && gatewayUrl && gatewayAccessToken) {
+    if (!explicitClientId && !options?.discoveryUrl && gatewayUrl && gatewayAccessToken) {
       const res = await fetch(`${gatewayUrl}/api/v1/auth/google/ai/refresh`, {
         method: 'POST',
         headers: {

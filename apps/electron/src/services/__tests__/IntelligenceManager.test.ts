@@ -1,7 +1,6 @@
-import { IntelligenceManager } from '../IntelligenceManager';
 import { IntelligenceProtocol } from '@ag/protocol';
-import { ServiceIds } from '../ServiceIds';
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { afterEach,beforeEach,describe,expect,it } from 'vitest';
+import { IntelligenceManager } from '../IntelligenceManager';
 
 describe('IntelligenceManager Lifecycle and IPC Protocol (Gate 4A.1)', () => {
   let manager: IntelligenceManager;

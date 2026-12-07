@@ -1,8 +1,7 @@
 import {
-  TerminalProtocol,
-  ExecutionBackendKind,
-  ExecutionTarget,
-  ExecutionContext,
+ExecutionBackendKind,
+ExecutionContext,
+TerminalProtocol
 } from '@ag/protocol';
 import { IProcess } from './types';
 

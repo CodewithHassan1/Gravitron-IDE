@@ -60,35 +60,10 @@ import {
 import { useModelStore } from '../../../stores/useModelStore';
 import { modelManager } from '../../../services/models/ModelManager';
 
-const DEFAULT_MODELS: Record<AgentProtocol.SupportedProviderType, string[]> = {
-  gemini: [
-    'gemini-2.5-flash',
-    'gemini-2.5-pro',
-    'gemini-2.5-flash-lite',
-    'gemini-3.5-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
-    'gemini-4-hydrogen',
-    'gemini-3.1-pro-preview',
-  ],
-  anthropic: [
-    'claude-3-5-sonnet-20241022',
-    'claude-3-7-sonnet-20250219',
-    'claude-3-5-haiku-20241022',
-  ],
-  openai: ['gpt-4o', 'gpt-4o-mini', 'o1', 'o3-mini'],
-  local: [],
-};
-
 const MODEL_FRIENDLY_NAMES: Record<string, string> = {
   'gemini-2.5-flash': 'Gemini 2.5 Flash',
   'gemini-2.5-pro': 'Gemini 2.5 Pro',
   'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite',
-  'gemini-3.5-flash': 'Gemini 3.5 Flash',
-  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
-  'gemini-3.8-flash': 'Gemini 3.8 Flash',
-  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
-  'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
   'claude-3-5-sonnet-20241022': 'Claude 3.5 Sonnet',
   'claude-3-7-sonnet-20250219': 'Claude 3.7 Sonnet',
   'claude-3-5-haiku-20241022': 'Claude 3.5 Haiku',
@@ -224,7 +199,7 @@ export function AIChatPanel() {
 
   const [selectedProvider, setSelectedProvider] =
     useState<AgentProtocol.SupportedProviderType>('gemini');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-2.5-flash');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [providerConfig, setProviderConfig] =
     useState<AgentProtocol.GetProviderConfigResponsePayload | null>(null);
   const hasManuallySelectedModelRef = useRef(false);
@@ -327,9 +302,9 @@ export function AIChatPanel() {
         .then((cfg) => {
           if (!cfg) return;
           setProviderConfig(cfg);
-          if (!hasManuallySelectedModelRef.current) {
-            setSelectedProvider(cfg.activeProvider);
-            setSelectedModel(cfg.activeModel);
+          if (!hasManuallySelectedModelRef.current && cfg.activeProvider === 'local') {
+            setSelectedProvider('local');
+            setSelectedModel(cfg.activeModel || '');
           }
         })
         .catch(() => {});
@@ -350,29 +325,25 @@ export function AIChatPanel() {
     };
   }, []);
 
-  // Automatically pick a ready connected account (OAuth free-tier / subscription / API key / local) and live model
+  // Automatically pick ONLY a genuinely connected provider with verified live models (or installed local model)
   useEffect(() => {
     const installedLocal = localSnapshot?.models.find((m) => m.installState === 'installed');
     const currentCloudConn =
       selectedProvider !== 'local'
         ? providerConnections.find((c) => c.providerType === selectedProvider)
         : undefined;
-    const currentCloudLegacyReady = Boolean(
-      selectedProvider !== 'local' &&
-        !currentCloudConn &&
-        providerConfig?.providers.find((p) => p.type === selectedProvider)?.isConfigured
-    );
+
     const currentReady =
       selectedProvider === 'local'
         ? Boolean(installedLocal)
-        : currentCloudConn?.status === 'connected' || currentCloudLegacyReady;
+        : Boolean(currentCloudConn?.status === 'connected' && currentCloudConn.availableModels.length > 0);
 
     if (
       currentReady &&
       currentCloudConn?.status === 'connected' &&
       currentCloudConn.availableModels.length > 0 &&
-      !currentCloudConn.availableModels.includes(selectedModel) &&
-      !hasManuallySelectedModelRef.current
+      !hasManuallySelectedModelRef.current &&
+      (!selectedModel || !currentCloudConn.availableModels.includes(selectedModel))
     ) {
       setSelectedModel(currentCloudConn.availableModels[0]);
       return;
@@ -390,9 +361,13 @@ export function AIChatPanel() {
       if (installedLocal) {
         setSelectedProvider('local');
         setSelectedModel(installedLocal.entry.id);
+        return;
+      }
+      if (selectedModel) {
+        setSelectedModel('');
       }
     }
-  }, [localSnapshot, providerConfig, providerConnections, selectedModel, selectedProvider]);
+  }, [localSnapshot, providerConnections, selectedModel, selectedProvider]);
 
   // Keep a single continuous event subscription across agentId changes so startup events are never missed
   useEffect(() => {
@@ -400,12 +375,21 @@ export function AIChatPanel() {
 
     const unsubscribe = agentManager.onEvent((event) => {
       processEvent(event);
+      const payload = event.payload as any;
+      if (
+        (payload?.type === AgentProtocol.AgentEventType.StateChanged &&
+          payload?.state === AgentProtocol.AgentState.Failed) ||
+        (payload?.type === AgentProtocol.AgentEventType.StreamEvent &&
+          payload?.event?.type === 'error')
+      ) {
+        void refreshProviderConnections();
+      }
     });
 
     return () => {
       unsubscribe();
     };
-  }, [agentManager, processEvent]);
+  }, [agentManager, processEvent, refreshProviderConnections]);
 
   // Attach snapshot only when reconnecting to an existing session without local state
   useEffect(() => {
@@ -830,11 +814,19 @@ export function AIChatPanel() {
     errorMessage || (state === AgentProtocol.AgentState.Failed ? lastError : null);
 
   const localActiveMeta = localSnapshot?.models.find((m) => m.entry.id === selectedModel);
+  const selectedCloudConn =
+    selectedProvider !== 'local'
+      ? providerConnections.find((c) => c.providerType === selectedProvider)
+      : undefined;
+  const selectedCloudMeta = selectedCloudConn?.discoveredModelsMeta?.find(
+    (dm) => dm.id === selectedModel
+  );
   const displayModelName =
     localActiveMeta?.entry.name ||
+    selectedCloudMeta?.displayName ||
     MODEL_FRIENDLY_NAMES[selectedModel] ||
     selectedModel ||
-    'Gemini 2.5 Flash';
+    'Select Model';
 
   // Filter messages if search is active
   const filteredMessages = useMemo(() => {
@@ -1812,7 +1804,7 @@ export function AIChatPanel() {
                       </button>
                     </div>
 
-                    {/* Cloud Models */}
+                    {/* Cloud Models — Verified Account / Subscription / API Key Only */}
                     {(
                       [
                         { key: 'gemini', label: 'Google Gemini' },
@@ -1821,16 +1813,8 @@ export function AIChatPanel() {
                       ] as const
                     ).map(({ key, label }) => {
                       const conn = providerConnections.find((c) => c.providerType === key);
-                      const legacyConfigured = Boolean(
-                        providerConfig?.providers.find((p) => p.type === key)?.isConfigured
-                      );
-                      const isBlockedStatus =
-                        conn?.status === 'unsupported_subscription_auth' ||
-                        conn?.status === 'usage_limit_reached' ||
-                        conn?.status === 'auth_expired' ||
-                        conn?.status === 'invalid_credentials';
                       const executableReady = Boolean(
-                        conn?.status === 'connected' || (!conn && legacyConfigured) || (legacyConfigured && !isBlockedStatus && conn?.authMethod === 'api_key')
+                        conn?.status === 'connected' && conn.availableModels.length > 0
                       );
                       const isOAuthAccount =
                         conn?.authMethod === 'chatgpt_oauth' ||
@@ -1839,26 +1823,26 @@ export function AIChatPanel() {
                       const routeBadge =
                         conn?.status === 'connected'
                           ? isOAuthAccount
-                            ? conn.projectId
-                              ? 'Account OAuth'
-                              : 'Subscription'
+                            ? conn.verificationState?.gcpProjectVerified && conn.projectId
+                              ? `GCP OAuth · ${conn.projectId}`
+                              : conn.projectId
+                                ? `OAuth · ${conn.projectId}`
+                                : 'Account OAuth'
                             : 'API Key'
                           : conn?.status === 'usage_limit_reached'
-                            ? 'Quota Reached'
+                            ? 'Quota Exhausted'
                             : conn?.status === 'unsupported_subscription_auth'
                               ? conn.subscription?.tierDisplayName || 'Restricted'
-                              : legacyConfigured && !isBlockedStatus
-                                ? 'API Key'
-                                : 'Not connected';
+                              : conn?.status === 'auth_expired'
+                                ? 'Re-auth Required'
+                                : 'Not Verified';
 
                       const modelsToShow =
                         executableReady && conn?.availableModels?.length
                           ? conn.availableModels.slice(0, 25)
-                          : executableReady
-                            ? DEFAULT_MODELS[key]
-                            : [];
+                          : [];
                       const unavailableMeta =
-                        executableReady && conn?.discoveredModelsMeta
+                        conn?.discoveredModelsMeta
                           ? conn.discoveredModelsMeta.filter((dm) => !dm.available).slice(0, 4)
                           : [];
 
@@ -1868,10 +1852,10 @@ export function AIChatPanel() {
                             <span className="truncate">{label}</span>
                             <span
                               className={cn(
-                                'text-[9px] px-1 rounded border shrink-0',
+                                'text-[9px] px-1 rounded border shrink-0 max-w-[130px] truncate',
                                 executableReady
                                   ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/50'
-                                  : conn?.status === 'usage_limit_reached' || conn?.status === 'unsupported_subscription_auth'
+                                  : conn?.status === 'usage_limit_reached' || conn?.status === 'unsupported_subscription_auth' || conn?.status === 'auth_expired'
                                     ? 'bg-amber-950/60 text-amber-300 border-amber-800/50'
                                     : 'bg-zinc-900 text-zinc-500 border-zinc-800'
                               )}
@@ -1881,40 +1865,68 @@ export function AIChatPanel() {
                           </div>
                           {modelsToShow.length > 0 ? (
                             <>
+                              {conn?.usage?.summaryText && (
+                                <div className="px-2 py-0.5 text-[9px] text-zinc-500 truncate" title={conn.usage.summaryText}>
+                                  {conn.verificationState?.gcpProjectVerified ? 'Cloud Quota' : 'Quota'}:{' '}
+                                  {conn.usage.quotaGroups?.[0]
+                                    ? conn.usage.quotaGroups[0].remaining !== undefined
+                                      ? `${conn.usage.quotaGroups[0].remaining}/${conn.usage.quotaGroups[0].limit} (${conn.usage.quotaGroups[0].windowLabel || 'quota'})`
+                                      : `Limit ${conn.usage.quotaGroups[0].limit} (${conn.usage.quotaGroups[0].windowLabel || 'quota'})`
+                                    : conn.usage.syncStatus === 'exhausted'
+                                      ? 'Exhausted'
+                                      : 'Unexposed by provider'}
+                                </div>
+                              )}
                               {modelsToShow.map((m) => {
                                 const isSelected = selectedProvider === key && selectedModel === m;
                                 const meta = conn?.discoveredModelsMeta?.find((dm) => dm.id === m);
                                 const friendly = meta?.displayName || MODEL_FRIENDLY_NAMES[m] || m;
+                                const isModelExhausted = Boolean(meta?.quotaExhausted);
                                 return (
                                   <button
                                     key={m}
+                                    type="button"
+                                    disabled={isModelExhausted}
                                     onClick={() => {
+                                      if (isModelExhausted) return;
                                       hasManuallySelectedModelRef.current = true;
                                       setSelectedProvider(key);
                                       setSelectedModel(m);
                                       setIsModelPickerOpen(false);
                                     }}
                                     title={
-                                      meta?.description ||
-                                      `Ready via ${routeBadge} (${conn?.subscription?.tierDisplayName || label})`
+                                      isModelExhausted
+                                        ? `${meta?.restrictionReason || 'Quota exhausted'}${meta?.quotaResetAt ? ` (resets ${meta.quotaResetAt})` : ''}`
+                                        : meta?.description ||
+                                          `Verified via ${routeBadge} (${conn?.subscription?.tierDisplayName || label})`
                                     }
                                     className={cn(
                                       'w-full text-left px-2 py-1 rounded-md text-[11px] transition-colors flex items-center justify-between gap-1',
-                                      isSelected
-                                        ? 'bg-primary/20 text-primary font-medium'
-                                        : 'text-zinc-300 hover:bg-zinc-800'
+                                      isModelExhausted
+                                        ? 'text-amber-300/60 bg-amber-950/15 cursor-not-allowed'
+                                        : isSelected
+                                          ? 'bg-primary/20 text-primary font-medium'
+                                          : 'text-zinc-300 hover:bg-zinc-800'
                                     )}
                                   >
                                     <div className="min-w-0">
                                       <div className="truncate">{friendly}</div>
-                                      {meta?.inputTokenLimit && (
+                                      {isModelExhausted ? (
+                                        <div className="text-[9px] text-amber-400 truncate">
+                                          Quota exhausted{meta?.quotaResetAt ? ` · resets ${new Date(meta.quotaResetAt).toLocaleTimeString()}` : ''}
+                                        </div>
+                                      ) : meta?.inputTokenLimit ? (
                                         <div className="text-[9px] text-zinc-500 truncate">
                                           {Math.round(meta.inputTokenLimit / 1000)}k context
                                         </div>
-                                      )}
+                                      ) : null}
                                     </div>
                                     <span className="flex items-center space-x-1 shrink-0">
-                                      {isSelected && <Check className="w-3 h-3 text-primary" />}
+                                      {isModelExhausted ? (
+                                        <Lock className="w-2.5 h-2.5 text-amber-400" />
+                                      ) : isSelected ? (
+                                        <Check className="w-3 h-3 text-primary" />
+                                      ) : null}
                                     </span>
                                   </button>
                                 );
@@ -1922,7 +1934,7 @@ export function AIChatPanel() {
                               {unavailableMeta.map((um) => (
                                 <div
                                   key={um.id}
-                                  title={um.unavailableReason || 'Unavailable for coding agent chat'}
+                                  title={um.unavailableReason || 'Restricted or unsupported for chat execution'}
                                   className="w-full text-left px-2 py-1 rounded-md text-[10px] text-zinc-600 flex items-center justify-between gap-1 cursor-not-allowed"
                                 >
                                   <span className="truncate">{um.displayName}</span>
@@ -1945,8 +1957,10 @@ export function AIChatPanel() {
                                 {conn?.status === 'unsupported_subscription_auth'
                                   ? `${conn.subscription?.tierDisplayName || label}: Connect GCP Project or API Key`
                                   : conn?.status === 'usage_limit_reached'
-                                    ? 'Account quota exhausted — switch or use API key'
-                                    : `Connect ${label} Account or API Key...`}
+                                    ? 'Quota exhausted — wait for reset or switch provider'
+                                    : conn?.status === 'auth_expired'
+                                      ? `Reconnect ${label} session...`
+                                      : `Connect ${label} Account or API Key...`}
                               </span>
                               <KeyRound className="w-2.5 h-2.5 shrink-0 text-zinc-500" />
                             </button>
@@ -1971,12 +1985,7 @@ export function AIChatPanel() {
                           );
                           const ready =
                             selectedProvider === 'local' ||
-                            activeConn?.status === 'connected' ||
-                            Boolean(
-                              !activeConn &&
-                                providerConfig?.providers.find((p) => p.type === selectedProvider)
-                                  ?.isConfigured
-                            );
+                            Boolean(activeConn?.status === 'connected' && activeConn.availableModels.length > 0);
                           return (
                             <span
                               className={cn(

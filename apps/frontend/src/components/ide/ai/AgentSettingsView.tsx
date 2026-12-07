@@ -75,7 +75,7 @@ export function AgentSettingsView({
     useState<AgentProtocol.GetProviderConfigResponsePayload | null>(null);
   const [selectedProvider, setSelectedProvider] =
     useState<AgentProtocol.SupportedProviderType>('gemini');
-  const [selectedModel, setSelectedModel] = useState<string>('gemini-3.5-flash');
+  const [selectedModel, setSelectedModel] = useState<string>('');
   const [apiKeyInput, setApiKeyInput] = useState<string>('');
   const [showApiKey, setShowApiKey] = useState<boolean>(false);
   const [baseUrlInput, setBaseUrlInput] = useState<string>('');
@@ -110,6 +110,7 @@ export function AgentSettingsView({
   const connectProviderOAuth = useModelStore((s) => s.connectProviderOAuth);
   const cancelProviderOAuth = useModelStore((s) => s.cancelProviderOAuth);
   const disconnectProvider = useModelStore((s) => s.disconnectProvider);
+  const switchProviderAccount = useModelStore((s) => s.switchProviderAccount);
   const [connectingProvider, setConnectingProvider] = useState<boolean>(false);
   const [connectingOAuth, setConnectingOAuth] = useState<boolean>(false);
   const [showDeveloperApiKey, setShowDeveloperApiKey] = useState<boolean>(false);
@@ -157,7 +158,7 @@ export function AgentSettingsView({
       if (provCfg) {
         setProviderConfig(provCfg);
         setSelectedProvider(provCfg.activeProvider);
-        setSelectedModel(provCfg.activeModel);
+        setSelectedModel(provCfg.activeModel || '');
       }
       if (policy) {
         applyPolicyToForm(policy);
@@ -749,10 +750,16 @@ export function AgentSettingsView({
                         ) : (
                           <Crown className="w-3.5 h-3.5" />
                         )}
-                        <span>{connectingOAuth ? 'Waiting for Google Browser Sign-In...' : 'Connect Google Account'}</span>
+                        <span>
+                          {connectingOAuth
+                            ? 'Waiting for Google Browser Sign-In...'
+                            : activeConn?.status === 'connected'
+                              ? 'Connect Another Google Account'
+                              : 'Connect Google Account'}
+                        </span>
                       </button>
 
-                      {activeConn?.status === 'connected' && (
+                      {activeConn && activeConn.status !== 'not_connected' && (
                         <button
                           type="button"
                           disabled={providerConnectionsLoading || loading || !ipcAvailable}
@@ -760,7 +767,7 @@ export function AgentSettingsView({
                           className="px-3 py-2 border border-border bg-background hover:bg-muted text-foreground text-xs font-medium rounded-md inline-flex items-center space-x-1.5 disabled:opacity-50 transition-colors"
                         >
                           <RefreshCw className={cn('w-3.5 h-3.5', providerConnectionsLoading && 'animate-spin')} />
-                          <span>Refresh Models</span>
+                          <span>Refresh Usage &amp; Models</span>
                         </button>
                       )}
 
@@ -832,6 +839,97 @@ export function AgentSettingsView({
                 {/* Google Cloud Project Selection (Official OAuth x-goog-user-project) */}
                 {activeCloudProvider === 'gemini' && (
                   <div className="space-y-2 pt-1">
+                    {activeConn?.connectedAccounts && activeConn.connectedAccounts.length > 0 && (
+                      <div className="rounded-md border border-border/70 bg-background/70 p-2 space-y-1.5">
+                        <div className="text-[10px] font-medium text-muted-foreground">
+                          Connected Google Accounts ({activeConn.connectedAccounts.length})
+                        </div>
+                        <div className="space-y-1">
+                          {activeConn.connectedAccounts.map((acct) => (
+                            <div
+                              key={acct.accountIdentity}
+                              className={cn(
+                                'flex flex-wrap items-center justify-between gap-2 rounded border px-2 py-1 text-[11px]',
+                                acct.active
+                                  ? 'border-emerald-700/60 bg-emerald-950/25 text-foreground'
+                                  : 'border-border/70 bg-background text-muted-foreground'
+                              )}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <span className="font-mono text-foreground truncate">{acct.accountIdentity}</span>
+                                {acct.active && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-900/60 text-emerald-300 border border-emerald-700/50">
+                                    Active
+                                  </span>
+                                )}
+                                {acct.projectId && (
+                                  <span className="text-[10px] font-mono text-muted-foreground">
+                                    · {acct.projectId}
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-muted-foreground">
+                                  · {acct.availableModelCount} models
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {!acct.active && (
+                                  <button
+                                    type="button"
+                                    disabled={connectingProvider || connectingOAuth}
+                                    onClick={async () => {
+                                      setConnectingProvider(true);
+                                      setFeedback(null);
+                                      try {
+                                        const conns = await switchProviderAccount('gemini', acct.accountIdentity);
+                                        const switched = conns.find((c) => c.providerType === 'gemini');
+                                        const cfg = await agentManager.getProviderConfig();
+                                        setProviderConfig(cfg);
+                                        onProviderConfigChanged?.(cfg);
+                                        if (switched?.availableModels?.length) {
+                                          setSelectedModel(switched.availableModels[0]);
+                                        }
+                                        setFeedback({
+                                          type: 'success',
+                                          text: `Switched active Google account to ${acct.accountIdentity}.`,
+                                        });
+                                      } finally {
+                                        setConnectingProvider(false);
+                                      }
+                                    }}
+                                    className="px-2 py-0.5 rounded border border-primary/50 bg-primary/15 hover:bg-primary/25 text-primary text-[10px] font-medium"
+                                  >
+                                    Switch
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={connectingProvider || connectingOAuth}
+                                  onClick={async () => {
+                                    setConnectingProvider(true);
+                                    setFeedback(null);
+                                    try {
+                                      await disconnectProvider('gemini', acct.accountIdentity);
+                                      const cfg = await agentManager.getProviderConfig();
+                                      setProviderConfig(cfg);
+                                      onProviderConfigChanged?.(cfg);
+                                      setFeedback({
+                                        type: 'success',
+                                        text: `Disconnected Google account ${acct.accountIdentity}.`,
+                                      });
+                                    } finally {
+                                      setConnectingProvider(false);
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 rounded border border-red-800/60 bg-red-950/30 hover:bg-red-950/60 text-red-300 text-[10px] font-medium"
+                                >
+                                  Disconnect
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {activeConn?.eligibleProjects && activeConn.eligibleProjects.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[11px] text-muted-foreground">Discovered GCP Projects:</span>
@@ -898,52 +996,189 @@ export function AgentSettingsView({
                   </div>
                 )}
 
-                {/* Subscription Recognition / Quota Details Box */}
-                {activeConn?.subscription && (
+                {/* Live Verification, Subscription Entitlement & Quota Panel */}
+                {(activeConn?.subscription || activeConn?.verificationState || activeConn?.usage) && (
                   <div
                     className={cn(
-                      'p-3 rounded-lg border text-xs space-y-1.5',
+                      'p-3 rounded-lg border text-xs space-y-2.5',
                       activeConn.status === 'usage_limit_reached'
                         ? 'border-amber-800/70 bg-amber-950/30 text-amber-100'
-                        : activeConn.subscription.thirdPartyExecutionPermitted
+                        : activeConn.subscription?.thirdPartyExecutionPermitted
                           ? 'border-emerald-800/60 bg-emerald-950/20 text-emerald-100'
                           : 'border-border bg-background/70 text-foreground'
                     )}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center space-x-2">
-                        <span className="font-semibold">{activeConn.subscription.tierDisplayName}</span>
-                        {activeConn.subscription.originLabel && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-zinc-700">
-                            {activeConn.subscription.originLabel}
+                    {activeConn.subscription && (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center space-x-2">
+                            <span className="font-semibold">{activeConn.subscription.tierDisplayName}</span>
+                            {activeConn.subscription.originLabel && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-zinc-700">
+                                {activeConn.subscription.originLabel}
+                              </span>
+                            )}
+                            {activeConn.subscription.expiresAt && (
+                              <span className="text-[10px] text-muted-foreground">
+                                Expires: {activeConn.subscription.expiresAt}
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={cn(
+                              'text-[10px] px-2 py-0.5 rounded border font-medium',
+                              activeConn.subscription.thirdPartyExecutionPermitted
+                                ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-300'
+                                : 'border-amber-700/60 bg-amber-950/60 text-amber-300'
+                            )}
+                          >
+                            {activeConn.subscription.thirdPartyExecutionPermitted
+                              ? 'Authorized for Direct IDE Execution'
+                              : 'Direct Third-Party Execution Restricted'}
                           </span>
-                        )}
-                        {activeConn.subscription.expiresAt && (
-                          <span className="text-[10px] text-muted-foreground">
-                            Expires: {activeConn.subscription.expiresAt}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className={cn(
-                          'text-[10px] px-2 py-0.5 rounded border font-medium',
-                          activeConn.subscription.thirdPartyExecutionPermitted
-                            ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-300'
-                            : 'border-amber-700/60 bg-amber-950/60 text-amber-300'
-                        )}
-                      >
-                        {activeConn.subscription.thirdPartyExecutionPermitted
-                          ? 'Authorized for Direct IDE Execution'
-                          : 'Direct Third-Party Execution Restricted'}
-                      </span>
-                    </div>
-                    <p className="text-[11px] opacity-90">{activeConn.subscription.explanation}</p>
-                    {activeConn.usage?.summaryText && (
-                      <p className="text-[10px] text-muted-foreground">
-                        Quota/Usage: {activeConn.usage.summaryText}
-                      </p>
+                        </div>
+                        <p className="text-[11px] opacity-90">{activeConn.subscription.explanation}</p>
+                      </>
                     )}
-                    {activeConn.recoveryHint && !activeConn.subscription.thirdPartyExecutionPermitted && (
+
+                    {/* Four-State Verification Matrix */}
+                    {activeConn.verificationState && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1 text-[10px]">
+                        <div className="rounded border border-border/70 bg-background/60 px-2 py-1">
+                          <div className="text-muted-foreground">Account</div>
+                          <div className="font-medium text-foreground truncate">
+                            {activeConn.verificationState.accountAuthenticated
+                              ? activeConn.accountIdentity || 'Authenticated'
+                              : 'Not Signed In'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-border/70 bg-background/60 px-2 py-1">
+                          <div className="text-muted-foreground">Subscription Tier</div>
+                          <div className="font-medium text-foreground">
+                            {activeConn.verificationState.gcpProjectVerified
+                              ? 'GCP Project Verified — Consumer Subscription Unverified'
+                              : activeConn.verificationState.subscriptionTierStatus === 'verified'
+                                ? 'Verified'
+                                : activeConn.verificationState.subscriptionTierStatus === 'consumer_restricted'
+                                  ? activeConn.verificationState.isTrialOrPromotional
+                                    ? 'Consumer (Trial/Promo)'
+                                    : 'Consumer Restricted'
+                                  : activeConn.verificationState.subscriptionTierStatus === 'unverified'
+                                    ? 'Tier Unverified'
+                                    : 'Not Connected'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-border/70 bg-background/60 px-2 py-1">
+                          <div className="text-muted-foreground">Model Access</div>
+                          <div className="font-medium text-foreground">
+                            {activeConn.verificationState.modelAccessStatus === 'verified'
+                              ? `Verified (${activeConn.availableModels.length})`
+                              : activeConn.verificationState.modelAccessStatus === 'restricted'
+                                ? 'Restricted'
+                                : 'Unverified'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-border/70 bg-background/60 px-2 py-1">
+                          <div className="text-muted-foreground">Quota Sync</div>
+                          <div className="font-medium text-foreground">
+                            {activeConn.verificationState.quotaStatus === 'retrieved'
+                              ? 'Retrieved (Live)'
+                              : activeConn.verificationState.quotaStatus === 'partial'
+                                ? 'Partial (Limits Only)'
+                                : activeConn.verificationState.quotaStatus === 'exhausted'
+                                  ? 'Quota Exhausted'
+                                  : 'Unavailable'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Dynamic Provider Quota & Window Panel */}
+                    {activeConn.usage && (
+                      <div className="rounded-md border border-border/70 bg-background/70 p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-foreground">
+                            {activeConn.verificationState?.gcpProjectVerified
+                              ? 'Live Google Cloud Project Quotas & Usage'
+                              : 'Live Usage & Quota Status'}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {activeConn.usage.lastSyncedAt
+                              ? `Last synced: ${new Date(activeConn.usage.lastSyncedAt).toLocaleTimeString()}`
+                              : 'Not yet synced'}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-muted-foreground">
+                          {activeConn.usage.summaryText}
+                        </p>
+
+                        {activeConn.usage.quotaGroups && activeConn.usage.quotaGroups.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            {activeConn.usage.quotaGroups.slice(0, 6).map((group) => (
+                              <div
+                                key={group.id}
+                                className="rounded border border-border/60 bg-background px-2.5 py-1.5 space-y-1 text-[10px]"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-medium text-foreground truncate">{group.label}</span>
+                                  <span className="text-muted-foreground shrink-0">
+                                    {group.remaining !== undefined && group.limit !== undefined
+                                      ? `${group.remaining.toLocaleString()} / ${group.limit.toLocaleString()} remaining`
+                                      : group.limit !== undefined
+                                        ? `Limit: ${group.limit.toLocaleString()} (${group.windowLabel || group.unit || 'project'})`
+                                        : group.windowLabel || 'Quota tracked'}
+                                  </span>
+                                </div>
+                                {group.remainingPercent !== undefined && (
+                                  <div className="h-1.5 w-full rounded bg-zinc-800 overflow-hidden">
+                                    <div
+                                      className={cn(
+                                        'h-full transition-all',
+                                        group.exhausted
+                                          ? 'bg-red-500'
+                                          : group.remainingPercent <= 20
+                                            ? 'bg-amber-400'
+                                            : 'bg-emerald-500'
+                                      )}
+                                      style={{ width: `${group.remainingPercent}%` }}
+                                    />
+                                  </div>
+                                )}
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[9px] text-muted-foreground">
+                                  <span>
+                                    {group.modelIds?.length
+                                      ? `Model dimension: ${group.modelIds.slice(0, 4).join(', ')}${group.modelIds.length > 4 ? ` +${group.modelIds.length - 4}` : ''}`
+                                      : `Shared project-wide Cloud quota (${group.metric || 'project'})`}
+                                  </span>
+                                  {group.resetAt && (
+                                    <span>Resets: {new Date(group.resetAt).toLocaleString()}</span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1 text-[10px] text-muted-foreground">
+                          <div>
+                            <span className="font-medium text-foreground">5-Hour Window:</span>{' '}
+                            {activeConn.usage.fiveHourWindowStatus || 'Unavailable'}
+                          </div>
+                          <div>
+                            <span className="font-medium text-foreground">Weekly Window:</span>{' '}
+                            {activeConn.usage.weeklyWindowStatus || 'Unavailable'}
+                          </div>
+                          <div>
+                            <span className="font-medium text-foreground">AI Credits:</span>{' '}
+                            {typeof activeConn.usage.aiCreditsBalance === 'number'
+                              ? `${activeConn.usage.aiCreditsBalance}`
+                              : activeConn.usage.aiCreditsStatus || 'Unavailable'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeConn.recoveryHint && !activeConn.subscription?.thirdPartyExecutionPermitted && (
                       <p className="text-[11px] text-primary">{activeConn.recoveryHint}</p>
                     )}
                     {activeConn.status === 'usage_limit_reached' && (
@@ -1052,7 +1287,7 @@ export function AgentSettingsView({
                       </span>
                     </span>
                     <span className="flex items-center space-x-1 text-[10px] text-muted-foreground">
-                      {activeProviderMeta?.isConfigured && (
+                      {(activeConn?.keyHint || activeConn?.authMethod === 'api_key') && (
                         <span className="text-emerald-400 font-medium mr-1">API Key Stored</span>
                       )}
                       {showDeveloperApiKey ? (
@@ -1063,24 +1298,27 @@ export function AgentSettingsView({
                     </span>
                   </button>
 
-                  {(showDeveloperApiKey || activeProviderMeta?.isConfigured || activeConn?.authMethod === 'api_key') && (
+                  {(showDeveloperApiKey || activeConn?.keyHint || activeConn?.authMethod === 'api_key') && (
                     <div className="space-y-4 pt-3">
                       <div className="space-y-1.5">
                         <label className="text-xs font-medium text-foreground">Default Model</label>
                         <select
                           value={selectedModel}
                           onChange={(e) => setSelectedModel(e.target.value)}
-                          className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                          disabled={!activeConn?.availableModels?.length}
+                          className="w-full h-9 bg-background border border-border rounded-md px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-60"
                         >
-                          {(
-                            (activeConn?.status === 'connected' && activeConn.availableModels.length > 0
-                              ? activeConn.availableModels
-                              : activeProviderMeta?.supportedModels) || [selectedModel]
-                          ).map((m) => (
-                            <option key={m} value={m}>
-                              {m}
+                          {activeConn?.status === 'connected' && activeConn.availableModels.length > 0 ? (
+                            activeConn.availableModels.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">
+                              No verified models — connect account or validate API key first
                             </option>
-                          ))}
+                          )}
                         </select>
                       </div>
 
@@ -1089,7 +1327,7 @@ export function AgentSettingsView({
                           <label className="text-xs font-medium text-foreground">
                             Developer API Key ({activeProviderMeta?.name || activeCloudProvider})
                           </label>
-                          {activeProviderMeta?.isConfigured && (
+                          {(activeConn?.keyHint || activeConn?.authMethod === 'api_key') && (
                             <span className="text-[10px] text-emerald-400 font-medium">
                               Stored in OS Vault (leave blank to keep existing)
                             </span>
@@ -1102,7 +1340,7 @@ export function AgentSettingsView({
                               value={apiKeyInput}
                               onChange={(e) => setApiKeyInput(e.target.value)}
                               placeholder={
-                                activeProviderMeta?.isConfigured
+                                activeConn?.keyHint || activeConn?.authMethod === 'api_key'
                                   ? '•••••••••••••••• (configured — enter new key to replace)'
                                   : 'Paste developer API key...'
                               }
@@ -1121,7 +1359,7 @@ export function AgentSettingsView({
                               )}
                             </button>
                           </div>
-                          {activeProviderMeta?.isConfigured && (
+                          {(activeConn?.keyHint || activeConn?.authMethod === 'api_key') && (
                             <button
                               type="button"
                               disabled={savingProvider}
@@ -1235,7 +1473,8 @@ export function AgentSettingsView({
                           <span>{testingProvider ? 'Testing...' : 'Test Model Ping'}</span>
                         </button>
 
-                        {(activeProviderMeta?.isConfigured ||
+                        {(activeConn?.keyHint ||
+                          activeConn?.authMethod === 'api_key' ||
                           activeConn?.status === 'connected' ||
                           activeConn?.status === 'unsupported_subscription_auth' ||
                           activeConn?.status === 'usage_limit_reached') && (

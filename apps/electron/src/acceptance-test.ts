@@ -1,17 +1,16 @@
-import { DefaultShellResolver } from './services/execution/resolvers/ShellResolver';
-import { DefaultProfileResolver } from './services/execution/resolvers/ProfileResolver';
-import { DefaultEnvironmentResolver } from './services/execution/resolvers/EnvironmentResolver';
-import { DefaultWorkingDirectoryResolver } from './services/execution/resolvers/WorkingDirectoryResolver';
-import { RegistryCapabilityResolver } from './services/execution/resolvers/CapabilityResolver';
-import { ExecutionPolicyPipeline } from './services/execution/policies/IExecutionPolicyPipeline';
-import { ExecutionBackendRegistry } from './services/terminal/pty/types';
-import { LocalBackend } from './services/terminal/pty/LocalBackend';
-import { DockerBackend } from './services/terminal/pty/DockerBackend';
-import { ExecutionContextResolver } from './services/execution/ExecutionContextResolver';
+import { Channels } from '@ag/protocol';
 import { TerminalService } from './services/TerminalService';
+import { ExecutionContextResolver } from './services/execution/ExecutionContextResolver';
 import { WorkspaceExecutionService } from './services/execution/WorkspaceExecutionService';
-import { Channels, TerminalProtocol } from '@ag/protocol';
-import { join } from 'path';
+import { ExecutionPolicyPipeline } from './services/execution/policies/IExecutionPolicyPipeline';
+import { RegistryCapabilityResolver } from './services/execution/resolvers/CapabilityResolver';
+import { DefaultEnvironmentResolver } from './services/execution/resolvers/EnvironmentResolver';
+import { DefaultProfileResolver } from './services/execution/resolvers/ProfileResolver';
+import { DefaultShellResolver } from './services/execution/resolvers/ShellResolver';
+import { DefaultWorkingDirectoryResolver } from './services/execution/resolvers/WorkingDirectoryResolver';
+import { DockerBackend } from './services/terminal/pty/DockerBackend';
+import { LocalBackend } from './services/terminal/pty/LocalBackend';
+import { ExecutionBackendRegistry } from './services/terminal/pty/types';
 
 async function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -32,8 +32,9 @@ export default function SettingsPage() {
   }, []);
 
   return (
-    <div className="flex flex-1 overflow-y-auto p-8 max-w-4xl mx-auto w-full">
-      <div className="w-52 border-r border-border pr-6 shrink-0">
+    <div className="h-full w-full overflow-y-auto">
+      <div className="flex p-8 max-w-5xl mx-auto w-full">
+        <div className="w-52 border-r border-border pr-6 shrink-0">
         <button
           type="button"
           onClick={() => router.back()}
@@ -96,7 +97,7 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <div className="flex-1 pl-8">
+      <div className="flex-1 min-w-0 pl-8">
         {activeTab === 'profile' && (
           <div>
             <h3 className="text-xl font-medium mb-6">Gravitron Account Profile</h3>
@@ -286,6 +287,7 @@ export default function SettingsPage() {
             )}
           </div>
         )}
+      </div>
       </div>
     </div>
   );

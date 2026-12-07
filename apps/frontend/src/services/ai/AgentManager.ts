@@ -321,6 +321,7 @@ export class AgentManager {
     if (!this.isAvailable()) return [];
     const gatewayAccessToken =
       payload?.gatewayAccessToken ||
+      (await this.ensureValidAccessToken(false).catch(() => undefined)) ||
       registeredAuthBridge?.getTokens()?.accessToken ||
       undefined;
     return (
@@ -340,6 +341,7 @@ export class AgentManager {
     const api = this.ensureAvailable('connectProviderOAuth');
     const gatewayAccessToken =
       payload?.gatewayAccessToken ||
+      (await this.ensureValidAccessToken(false).catch(() => undefined)) ||
       registeredAuthBridge?.getTokens()?.accessToken ||
       undefined;
     return await api.connectProviderOAuth({
@@ -353,9 +355,14 @@ export class AgentManager {
     return (await (window as any).agApi?.agent?.cancelProviderOAuth?.()) || { cancelled: false };
   }
 
-  async disconnectProvider(providerType: string): Promise<any[]> {
+  async disconnectProvider(providerType: string, accountIdentity?: string): Promise<any[]> {
     const api = this.ensureAvailable('disconnectProvider');
-    return await api.disconnectProvider(providerType);
+    return await api.disconnectProvider(providerType, accountIdentity);
+  }
+
+  async switchProviderAccount(providerType: string, accountIdentity: string): Promise<any[]> {
+    const api = this.ensureAvailable('switchProviderAccount');
+    return await api.switchProviderAccount(providerType, accountIdentity);
   }
 
   async setActiveUser(userId?: string | null): Promise<any[]> {

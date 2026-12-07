@@ -42,7 +42,8 @@ interface ModelStoreState {
     planHint?: string;
   }) => Promise<ProviderConnectionInfo | null>;
   cancelProviderOAuth: () => Promise<void>;
-  disconnectProvider: (providerType: CloudProviderId) => Promise<ProviderConnectionInfo[]>;
+  disconnectProvider: (providerType: CloudProviderId, accountIdentity?: string) => Promise<ProviderConnectionInfo[]>;
+  switchProviderAccount: (providerType: CloudProviderId, accountIdentity: string) => Promise<ProviderConnectionInfo[]>;
   syncActiveUser: (userId?: string | null) => Promise<void>;
   refreshLocalModels: () => Promise<LocalModelsSnapshot | null>;
   applyDownloadProgress: (info: DownloadProgressInfo) => void;
@@ -143,9 +144,16 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     await agentManager.cancelProviderOAuth();
   },
 
-  disconnectProvider: async (providerType) => {
+  disconnectProvider: async (providerType, accountIdentity) => {
     if (!agentManager.isAvailable()) return [];
-    const conns = await agentManager.disconnectProvider(providerType);
+    const conns = await agentManager.disconnectProvider(providerType, accountIdentity);
+    set({ providerConnections: conns || [] });
+    return conns || [];
+  },
+
+  switchProviderAccount: async (providerType, accountIdentity) => {
+    if (!agentManager.isAvailable()) return [];
+    const conns = await agentManager.switchProviderAccount(providerType, accountIdentity);
     set({ providerConnections: conns || [] });
     return conns || [];
   },

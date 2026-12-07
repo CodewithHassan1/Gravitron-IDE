@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
-import * as path from 'path';
 import * as os from 'os';
+import * as path from 'path';
+import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { SecureCredentialStore } from '../SecureCredentialStore';
 
 describe('SecureCredentialStore', () => {
@@ -113,6 +113,114 @@ describe('SecureCredentialStore', () => {
     } finally {
       if (prevProd !== undefined) process.env.IS_PACKAGED = prevProd;
       else delete process.env.IS_PACKAGED;
+    }
+  });
+
+  it('persists fallbackEncryptedOAuthToken and refreshToken across restarts and isolates per user', () => {
+    const store1 = new SecureCredentialStore(customConfigPath);
+    store1.setActiveUserId('user-alpha');
+    store1.saveOAuthConnection({
+      providerType: 'gemini',
+      status: 'connected',
+      authMethod: 'google_cloud_adc',
+      accessLayer: 'official_third_party_subscription',
+      accountIdentity: 'alpha@gmail.com',
+      projectId: 'proj-alpha',
+      availableModels: ['gemini-3.5-flash-lite'],
+      accessToken: 'ya29.fallback-access-alpha',
+      refreshToken: '1//fallback-refresh-alpha',
+      expiresAt: Date.now() + 3600_000,
+    });
+
+    // Reload for same user on restart
+    const store2 = new SecureCredentialStore(customConfigPath);
+    store2.setActiveUserId('user-alpha');
+    const credAlpha = store2.getExecutionCredential('gemini');
+    expect(credAlpha.kind).toBe('oauth_bearer');
+    if (credAlpha.kind === 'oauth_bearer') {
+      expect(credAlpha.token).toBe('ya29.fallback-access-alpha');
+      expect(credAlpha.refreshToken).toBe('1//fallback-refresh-alpha');
+      expect(credAlpha.projectId).toBe('proj-alpha');
+    }
+
+    // Switching account isolates credentials completely
+    store2.setActiveUserId('user-beta');
+    expect(store2.getExecutionCredential('gemini').kind).toBe('blocked');
+    store2.setActiveUserId('user-alpha');
+    expect(store2.getExecutionCredential('gemini').kind).toBe('oauth_bearer');
+  });
+
+  it('defers encryptedOAuthToken and refreshToken decryption until Electron app.whenReady and preserves them across early saves', async () => {
+    let electronReady = false;
+    vi.resetModules();
+    vi.doMock('electron', () => ({
+      app: {
+        isPackaged: false,
+        isReady: () => electronReady,
+        getPath: () => tmpDir,
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => electronReady,
+        encryptString: (plain: string) => Buffer.from(`MOCKSAFE:${plain}`, 'utf8'),
+        decryptString: (buf: Buffer) => {
+          const s = buf.toString('utf8');
+          if (!s.startsWith('MOCKSAFE:')) throw new Error('Invalid ciphertext');
+          return s.slice('MOCKSAFE:'.length);
+        },
+      },
+    }));
+
+    try {
+      const { SecureCredentialStore: MockedStore } = await import('../SecureCredentialStore');
+
+      // Initial session while Electron IS ready encrypts OAuth tokens using safeStorage
+      electronReady = true;
+      const writer = new MockedStore(customConfigPath);
+      writer.saveOAuthConnection({
+        providerType: 'gemini',
+        status: 'connected',
+        authMethod: 'google_cloud_adc',
+        accessLayer: 'official_third_party_subscription',
+        accountIdentity: 'safe@gmail.com',
+        projectId: 'proj-safe-1',
+        availableModels: ['gemini-3.5-flash-lite'],
+        accessToken: 'ya29.safestorage-access',
+        refreshToken: '1//safestorage-refresh',
+        expiresAt: Date.now() + 3600_000,
+      });
+
+      const onDisk = JSON.parse(fs.readFileSync(customConfigPath, 'utf8'));
+      expect(onDisk.providers.gemini.encryptedOAuthToken).toBeTruthy();
+      expect(onDisk.providers.gemini.encryptedOAuthRefreshToken).toBeTruthy();
+      expect(JSON.stringify(onDisk)).not.toContain('ya29.safestorage-access');
+
+      // Simulated cold restart BEFORE app.whenReady() (electronReady === false)
+      electronReady = false;
+      const restarted = new MockedStore(customConfigPath);
+      expect((restarted as any).pendingEncryptedReload).toBe(true);
+
+      // An early save before app.whenReady() MUST NOT overwrite encrypted OAuth tokens
+      restarted.setProviderConfig({ providerType: 'openai', model: 'gpt-4o' });
+      const stillOnDisk = JSON.parse(fs.readFileSync(customConfigPath, 'utf8'));
+      expect(stillOnDisk.providers.gemini.encryptedOAuthToken).toBe(
+        onDisk.providers.gemini.encryptedOAuthToken
+      );
+      expect(stillOnDisk.providers.gemini.encryptedOAuthRefreshToken).toBe(
+        onDisk.providers.gemini.encryptedOAuthRefreshToken
+      );
+
+      // Once Electron is ready, ensureLoaded() / getExecutionCredential() restores OAuth tokens
+      electronReady = true;
+      const restored = restarted.getExecutionCredential('gemini');
+      expect(restored.kind).toBe('oauth_bearer');
+      if (restored.kind === 'oauth_bearer') {
+        expect(restored.token).toBe('ya29.safestorage-access');
+        expect(restored.refreshToken).toBe('1//safestorage-refresh');
+        expect(restored.projectId).toBe('proj-safe-1');
+      }
+    } finally {
+      vi.doUnmock('electron');
+      vi.resetModules();
     }
   });
 });

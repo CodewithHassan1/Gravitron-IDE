@@ -8,18 +8,28 @@ export enum ProviderErrorType {
   Unknown = 'Unknown',
 }
 
+export interface ProviderQuotaErrorDetails {
+  retryAfterSeconds?: number;
+  resetAt?: string;
+  quotaMetric?: string;
+  quotaId?: string;
+  reason?: string;
+}
+
 export class ProviderError extends Error {
   public errorType: ProviderErrorType;
   public provider: string;
   public statusCode?: number;
   public isTransient: boolean;
+  public quotaDetails?: ProviderQuotaErrorDetails;
 
   constructor(
     message: string,
     errorType: ProviderErrorType,
     provider: string,
     isTransient: boolean = false,
-    statusCode?: number
+    statusCode?: number,
+    quotaDetails?: ProviderQuotaErrorDetails
   ) {
     super(message);
     this.name = 'ProviderError';
@@ -27,5 +37,6 @@ export class ProviderError extends Error {
     this.provider = provider;
     this.isTransient = isTransient;
     this.statusCode = statusCode;
+    this.quotaDetails = quotaDetails;
   }
 }

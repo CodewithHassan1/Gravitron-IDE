@@ -9,16 +9,36 @@ import {
   ChatMessage,
   ToolCall,
 } from '../types';
-import { ProviderError, ProviderErrorType } from '../errors';
+import { ProviderError, ProviderErrorType, type ProviderQuotaErrorDetails } from '../errors';
 import { AGLogger } from '@ag/logger';
 
 const logger = new AGLogger('GeminiProvider', '1.0.0');
 
+const SUPPORTED_GEMINI_SCHEMA_KEYS = new Set([
+  'type',
+  'format',
+  'title',
+  'description',
+  'nullable',
+  'enum',
+  'maxItems',
+  'minItems',
+  'properties',
+  'required',
+  'items',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'anyOf',
+]);
+
 /**
- * Cleans and dereferences JSON schemas to conform to Google Gemini function declaration specifications.
- * Inlines $defs/$ref and removes unsupported OpenAPI schema keywords.
+ * Cleans and dereferences JSON schemas to conform to Google Gemini REST Schema protobuf specifications.
+ * Inlines $defs/$ref, normalizes nullable unions, and strips unsupported JSON Schema keywords such as additionalProperties.
  */
-function cleanSchemaForGemini(schema: Record<string, any>): Record<string, any> {
+export function cleanSchemaForGemini(schema: Record<string, any>): Record<string, any> {
   if (!schema || typeof schema !== 'object') {
     return { type: 'object', properties: {} };
   }
@@ -26,38 +46,173 @@ function cleanSchemaForGemini(schema: Record<string, any>): Record<string, any> 
   const cloned = JSON.parse(JSON.stringify(schema));
   const defs = cloned.$defs || cloned.definitions || {};
 
-  function resolveRefs(obj: any): any {
-    if (!obj || typeof obj !== 'object') return obj;
-
-    if (Array.isArray(obj)) {
-      return obj.map(resolveRefs);
+  function sanitizeNode(node: any, visitedRefs: Set<string>): Record<string, any> {
+    if (!node || typeof node !== 'object') {
+      return { type: 'string' };
     }
 
-    if (obj.$ref && typeof obj.$ref === 'string') {
-      const refKey = obj.$ref.replace(/^#\/(\$defs|definitions)\//, '');
-      if (defs[refKey]) {
-        const resolved = resolveRefs(JSON.parse(JSON.stringify(defs[refKey])));
-        delete obj.$ref;
-        Object.assign(obj, resolved);
+    let current: Record<string, any> = Array.isArray(node) ? { anyOf: node } : { ...node };
+
+    // Resolve local $ref with cycle guard
+    if (typeof current.$ref === 'string') {
+      const refPath = current.$ref;
+      const refKey = refPath.replace(/^#\/(\$defs|definitions)\//, '');
+      const { $ref: _dropRef, ...siblings } = current;
+      if (defs[refKey] && !visitedRefs.has(refPath)) {
+        const nextVisited = new Set(visitedRefs);
+        nextVisited.add(refPath);
+        const resolved = sanitizeNode(JSON.parse(JSON.stringify(defs[refKey])), nextVisited);
+        const cleanedSiblings = Object.keys(siblings).length > 0 ? sanitizeNode(siblings, nextVisited) : {};
+        current = { ...resolved, ...cleanedSiblings };
+      } else {
+        current = siblings;
       }
     }
 
-    const clean: Record<string, any> = {};
-    for (const [key, val] of Object.entries(obj)) {
-      if (key === '$defs' || key === 'definitions' || key === '$schema') {
+    // Merge allOf into current object schema
+    if (Array.isArray(current.allOf)) {
+      const mergedProps: Record<string, any> = { ...(current.properties || {}) };
+      const mergedReq = new Set<string>(Array.isArray(current.required) ? current.required : []);
+      let mergedType = current.type;
+      let mergedDesc = current.description;
+      for (const sub of current.allOf) {
+        const cleanSub = sanitizeNode(sub, visitedRefs);
+        if (!mergedType && cleanSub.type) mergedType = cleanSub.type;
+        if (!mergedDesc && cleanSub.description) mergedDesc = cleanSub.description;
+        if (cleanSub.properties && typeof cleanSub.properties === 'object') {
+          Object.assign(mergedProps, cleanSub.properties);
+        }
+        if (Array.isArray(cleanSub.required)) {
+          for (const r of cleanSub.required) mergedReq.add(r);
+        }
+      }
+      if (mergedType) current.type = mergedType;
+      if (mergedDesc) current.description = mergedDesc;
+      if (Object.keys(mergedProps).length > 0) current.properties = mergedProps;
+      if (mergedReq.size > 0) current.required = Array.from(mergedReq);
+      delete current.allOf;
+    }
+
+    // Handle oneOf / anyOf nullable wrappers cleanly
+    const unionKey = Array.isArray(current.anyOf)
+      ? 'anyOf'
+      : Array.isArray(current.oneOf)
+        ? 'oneOf'
+        : null;
+    if (unionKey) {
+      const variants = current[unionKey] as any[];
+      const hasNull = variants.some((v) => v && v.type === 'null');
+      const nonNull = variants.filter((v) => !(v && v.type === 'null'));
+      if (nonNull.length === 1) {
+        const inner = sanitizeNode(nonNull[0], visitedRefs);
+        const desc = current.description;
+        delete current[unionKey];
+        current = {
+          ...inner,
+          ...current,
+          ...(hasNull ? { nullable: true } : {}),
+          ...(desc ? { description: desc } : {}),
+        };
+      } else if (nonNull.length > 1) {
+        current.anyOf = nonNull.map((v) => sanitizeNode(v, visitedRefs));
+        if (unionKey === 'oneOf') delete current.oneOf;
+        if (hasNull) current.nullable = true;
+      } else {
+        delete current[unionKey];
+        current.type = 'string';
+        current.nullable = true;
+      }
+    }
+
+    // Normalize array-form JSON Schema `type` (e.g. ["string", "null"])
+    if (Array.isArray(current.type)) {
+      const nonNullTypes = current.type.filter((t) => t !== 'null');
+      if (current.type.includes('null')) {
+        current.nullable = true;
+      }
+      current.type = nonNullTypes[0] || 'string';
+    } else if (current.type === 'null') {
+      current.type = 'string';
+      current.nullable = true;
+    }
+
+    // Convert const -> enum
+    if (current.const !== undefined) {
+      current.enum = [String(current.const)];
+      if (!current.type) {
+        current.type =
+          typeof current.const === 'number'
+            ? 'number'
+            : typeof current.const === 'boolean'
+              ? 'boolean'
+              : 'string';
+      }
+      delete current.const;
+    }
+
+    const out: Record<string, any> = {};
+    for (const [key, val] of Object.entries(current)) {
+      if (!SUPPORTED_GEMINI_SCHEMA_KEYS.has(key) || val === undefined) {
         continue;
       }
-      clean[key] = resolveRefs(val);
+      if (key === 'properties' && val && typeof val === 'object' && !Array.isArray(val)) {
+        const cleanProps: Record<string, any> = {};
+        for (const [propName, propSchema] of Object.entries(val)) {
+          cleanProps[propName] = sanitizeNode(propSchema, visitedRefs);
+        }
+        out.properties = cleanProps;
+      } else if (key === 'items') {
+        out.items = Array.isArray(val)
+          ? sanitizeNode(val[0] || { type: 'string' }, visitedRefs)
+          : sanitizeNode(val, visitedRefs);
+      } else if (key === 'enum' && Array.isArray(val)) {
+        out.enum = val.map((item) => String(item));
+      } else if (key === 'required' && Array.isArray(val)) {
+        out.required = val.filter((r) => typeof r === 'string');
+      } else {
+        out[key] = val;
+      }
     }
 
-    return clean;
+    // Infer type if missing
+    if (!out.type && !out.anyOf) {
+      if (out.properties) out.type = 'object';
+      else if (out.items) out.type = 'array';
+    }
+
+    // Filter `required` to keys that actually exist in `properties`
+    if (Array.isArray(out.required)) {
+      if (out.properties && typeof out.properties === 'object') {
+        out.required = out.required.filter((reqKey: string) => reqKey in out.properties);
+      } else {
+        delete out.required;
+      }
+      if (out.required && out.required.length === 0) {
+        delete out.required;
+      }
+    }
+
+    // Ensure arrays always declare an `items` schema for Gemini
+    if (out.type === 'array' && !out.items) {
+      out.items = { type: 'string' };
+    }
+
+    // Omit empty nested properties only when unnecessary; keep clean object definition
+    if (out.type === 'object' && out.properties && Object.keys(out.properties).length === 0) {
+      delete out.properties;
+    }
+
+    return out;
   }
 
-  const result = resolveRefs(cloned);
-  delete result.$defs;
-  delete result.definitions;
-  delete result.$schema;
-  return result;
+  const sanitized = sanitizeNode(cloned, new Set());
+  if (!sanitized.type && !sanitized.anyOf) {
+    sanitized.type = 'object';
+  }
+  if (sanitized.type === 'object' && !sanitized.properties) {
+    sanitized.properties = {};
+  }
+  return sanitized;
 }
 
 export class GeminiProvider implements AIProvider {
@@ -164,11 +319,63 @@ export class GeminiProvider implements AIProvider {
     return payload;
   }
 
+  private parseQuotaDetails(rawBody: string, resHeaders?: Headers): ProviderQuotaErrorDetails | undefined {
+    const details: ProviderQuotaErrorDetails = {};
+    const retryAfterHeader = resHeaders?.get('retry-after');
+    if (retryAfterHeader) {
+      const sec = Number(retryAfterHeader);
+      if (Number.isFinite(sec) && sec > 0) {
+        details.retryAfterSeconds = sec;
+        details.resetAt = new Date(Date.now() + sec * 1000).toISOString();
+      } else {
+        const parsedDate = Date.parse(retryAfterHeader);
+        if (!Number.isNaN(parsedDate)) {
+          details.resetAt = new Date(parsedDate).toISOString();
+        }
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(rawBody);
+      const errDetails = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+      for (const item of errDetails) {
+        if (typeof item?.retryDelay === 'string') {
+          const m = item.retryDelay.trim().match(/^(\d+(?:\.\d+)?)s$/i);
+          if (m) {
+            const sec = Math.ceil(Number(m[1]));
+            details.retryAfterSeconds = sec;
+            details.resetAt = new Date(Date.now() + sec * 1000).toISOString();
+          }
+        }
+        if (Array.isArray(item?.violations) && item.violations.length > 0) {
+          const v = item.violations[0];
+          if (v?.quotaMetric) details.quotaMetric = String(v.quotaMetric);
+          if (v?.quotaId) details.quotaId = String(v.quotaId);
+          if (v?.description || v?.subject) {
+            details.reason = String(v.description || v.subject);
+          }
+        }
+        if (item?.reason && !details.reason) {
+          details.reason = String(item.reason);
+        }
+      }
+    } catch {
+      // Non-JSON body
+    }
+
+    return Object.keys(details).length > 0 ? details : undefined;
+  }
+
   private async throwHttpError(res: Response): Promise<never> {
     const rawBody = await res.text().catch(() => '');
     const readable = this.extractReadableMessage(rawBody) || `HTTP ${res.status} ${res.statusText}`;
-    const err = new Error(readable) as Error & { status?: number };
+    const quotaDetails = this.parseQuotaDetails(rawBody, res.headers);
+    const err = new Error(readable) as Error & {
+      status?: number;
+      quotaDetails?: ProviderQuotaErrorDetails;
+    };
     err.status = res.status;
+    err.quotaDetails = quotaDetails;
     throw err;
   }
 
@@ -364,24 +571,32 @@ export class GeminiProvider implements AIProvider {
 
     const status = err.status || err.code;
     const readableMessage = this.extractReadableMessage(err.message || '');
+    const quotaDetails: ProviderQuotaErrorDetails | undefined = err.quotaDetails;
 
     if (status) {
       if (status === 401 || status === 403) {
         return new ProviderError(
-          readableMessage || 'Gemini authentication failed: invalid or unauthorized API key',
+          readableMessage || 'Gemini authentication failed: invalid or unauthorized credentials',
           ProviderErrorType.Authentication,
           'gemini',
           false,
-          status
+          status,
+          quotaDetails
         );
       }
       if (status === 429) {
+        const suffixParts: string[] = [];
+        if (quotaDetails?.quotaMetric) suffixParts.push(`metric=${quotaDetails.quotaMetric}`);
+        if (quotaDetails?.resetAt) suffixParts.push(`resetAt=${quotaDetails.resetAt}`);
+        const baseMsg = readableMessage || 'Gemini rate limit or quota exceeded';
+        const fullMsg = suffixParts.length > 0 ? `${baseMsg} [${suffixParts.join(' ')}]` : baseMsg;
         return new ProviderError(
-          readableMessage || 'Gemini rate limit or quota exceeded',
+          fullMsg,
           ProviderErrorType.RateLimit,
           'gemini',
           true,
-          status
+          status,
+          quotaDetails
         );
       }
       if (status === 503 || status === 500) {
@@ -390,7 +605,8 @@ export class GeminiProvider implements AIProvider {
           ProviderErrorType.Unknown,
           'gemini',
           true,
-          status
+          status,
+          quotaDetails
         );
       }
       if (status === 400) {
@@ -399,7 +615,8 @@ export class GeminiProvider implements AIProvider {
           ProviderErrorType.InvalidRequest,
           'gemini',
           false,
-          status
+          status,
+          quotaDetails
         );
       }
     }
@@ -408,7 +625,9 @@ export class GeminiProvider implements AIProvider {
       readableMessage || 'Unknown Gemini error',
       ProviderErrorType.Unknown,
       'gemini',
-      false
+      false,
+      undefined,
+      quotaDetails
     );
   }
 

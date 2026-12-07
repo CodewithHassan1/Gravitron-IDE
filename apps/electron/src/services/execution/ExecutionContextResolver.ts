@@ -1,16 +1,14 @@
 import {
-  ExecutionRequest,
-  ExecutionContext,
-  ExecutionProfile,
-  ShellDescriptor,
+ExecutionContext,
+ExecutionRequest
 } from '@ag/protocol';
 import {
-  IContextResolver,
-  IProfileResolver,
-  IEnvironmentResolver,
-  IWorkingDirectoryResolver,
-  IShellResolver,
-  ICapabilityResolver,
+ICapabilityResolver,
+IContextResolver,
+IEnvironmentResolver,
+IProfileResolver,
+IShellResolver,
+IWorkingDirectoryResolver,
 } from './IResolvers';
 
 export class ExecutionContextResolver implements IContextResolver {

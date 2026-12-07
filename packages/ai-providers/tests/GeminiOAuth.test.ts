@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProviderFactory } from '../src/factory';
+import { cleanSchemaForGemini } from '../src/providers/GeminiProvider';
 import { ProviderError, ProviderErrorType } from '../src/errors';
 import { AIStreamEventType } from '../src/types';
 
@@ -223,5 +224,235 @@ describe('GeminiProvider OAuth Bearer and Vertex AI OAuth support', () => {
         messages: [{ role: 'user', content: 'hi' }],
       })
     ).rejects.toSatisfy((err: ProviderError) => err.errorType === ProviderErrorType.Authentication);
+
+    // Verify 429 RESOURCE_EXHAUSTED parses RetryInfo + QuotaFailure details without fabricating limits
+    const noRetryProvider = ProviderFactory.createProvider('gemini', {
+      authMode: 'oauth_bearer',
+      oauthAccessToken: 'valid-token',
+      maxRetries: 0,
+    });
+    globalThis.fetch = vi.fn().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 429,
+            message: 'Quota exceeded for quota metric generate_content_requests',
+            status: 'RESOURCE_EXHAUSTED',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+                violations: [
+                  {
+                    quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+                    quotaId: 'GenerateRequestsPerMinutePerProjectPerModel',
+                  },
+                ],
+              },
+              {
+                '@type': 'type.googleapis.com/google.rpc.RetryInfo',
+                retryDelay: '35s',
+              },
+            ],
+          },
+        }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      )
+    ) as any;
+
+    await expect(
+      noRetryProvider.completeChat({
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'hi' }],
+      })
+    ).rejects.toSatisfy(
+      (err: ProviderError) =>
+        err.errorType === ProviderErrorType.RateLimit &&
+        err.quotaDetails?.quotaMetric ===
+          'generativelanguage.googleapis.com/generate_content_requests' &&
+        err.quotaDetails?.retryAfterSeconds === 35 &&
+        Boolean(err.quotaDetails?.resetAt)
+    );
+  });
+
+  it('strips additionalProperties and unsupported JSON Schema keywords recursively while preserving nested tool declarations', async () => {
+    const dirtySchema = {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      $id: 'https://gravitron.local/tool.json',
+      type: 'object',
+      additionalProperties: false,
+      $defs: {
+        EditItem: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            lineRange: {
+              type: ['integer', 'null'],
+              description: 'Optional starting line',
+              default: 1,
+            },
+            replacement: {
+              type: 'string',
+              minLength: 1,
+              description: 'Replacement text',
+            },
+          },
+          required: ['replacement', 'nonExistentField'],
+        },
+      },
+      properties: {
+        path: { type: 'string', description: 'Workspace relative path' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          items: { $ref: '#/$defs/EditItem' },
+          description: 'List of edits',
+        },
+        metadata: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          properties: {},
+          description: 'Arbitrary record metadata',
+        },
+        mode: {
+          anyOf: [{ type: 'string', enum: ['fast', 'safe'] }, { type: 'null' }],
+          description: 'Execution mode',
+        },
+      },
+      required: ['path', 'edits'],
+    };
+
+    const cleaned = cleanSchemaForGemini(dirtySchema);
+    const serialized = JSON.stringify(cleaned);
+    expect(serialized).not.toContain('additionalProperties');
+    expect(serialized).not.toContain('$schema');
+    expect(serialized).not.toContain('$defs');
+    expect(serialized).not.toContain('$id');
+    expect(serialized).not.toContain('"default"');
+
+    expect(cleaned.type).toBe('object');
+    expect(cleaned.required).toEqual(['path', 'edits']);
+    expect(cleaned.properties.path).toEqual({ type: 'string', description: 'Workspace relative path' });
+    expect(cleaned.properties.edits.type).toBe('array');
+    expect(cleaned.properties.edits.minItems).toBe(1);
+    expect(cleaned.properties.edits.items.properties.lineRange).toEqual({
+      type: 'integer',
+      nullable: true,
+      description: 'Optional starting line',
+    });
+    expect(cleaned.properties.edits.items.properties.replacement).toEqual({
+      type: 'string',
+      minLength: 1,
+      description: 'Replacement text',
+    });
+    expect(cleaned.properties.edits.items.required).toEqual(['replacement']);
+    expect(cleaned.properties.mode).toEqual({
+      type: 'string',
+      enum: ['fast', 'safe'],
+      nullable: true,
+      description: 'Execution mode',
+    });
+    expect(cleaned.properties.metadata).toEqual({
+      type: 'object',
+      description: 'Arbitrary record metadata',
+    });
+
+    // Verify mapped payload sent by streamChat contains multiple cleaned tool declarations
+    let capturedBody: any = null;
+    globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body || '{}'));
+      return new Response(
+        createSseStream([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        ]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }) as any;
+
+    const provider = ProviderFactory.createProvider('gemini', {
+      authMode: 'oauth_bearer',
+      oauthAccessToken: 'tok-schema-test',
+      projectId: 'proj-schema-test',
+    });
+    for await (const _ev of provider.streamChat({
+      model: 'gemini-3.5-flash-lite',
+      messages: [{ role: 'user', content: 'test' }],
+      tools: [
+        { name: 'read_file', description: 'Read file', inputSchema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string' } }, required: ['path'] } },
+        { name: 'write_file', description: 'Write file', inputSchema: dirtySchema },
+      ],
+    })) {
+      // consume
+    }
+
+    const decls = capturedBody.tools[0].functionDeclarations;
+    expect(decls).toHaveLength(2);
+    expect(JSON.stringify(decls)).not.toContain('additionalProperties');
+    expect(decls[0].parameters.required).toEqual(['path']);
+    expect(decls[1].parameters.properties.edits.items.required).toEqual(['replacement']);
+  });
+
+  it('strips additionalProperties from deeply nested arrays and object $defs while preserving nullable union types and enum', () => {
+    const dirty = {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              tags: { type: 'array', items: { type: 'string', minLength: 1 } },
+              priority: { type: ['string', 'null'], enum: ['low', 'high', null], nullable: true },
+            },
+            required: ['tags'],
+          },
+        },
+        mode: { type: 'string', enum: ['read', 'write'], minimum: 1, maximum: 10 },
+      },
+      required: ['items'],
+    };
+
+    const cleaned = cleanSchemaForGemini(dirty);
+    const serialized = JSON.stringify(cleaned);
+    expect(serialized).not.toContain('additionalProperties');
+    expect(serialized).not.toContain('$schema');
+    expect(serialized).not.toContain('$defs');
+    expect(serialized).not.toContain('$id');
+    expect(serialized).not.toContain('"default"');
+
+    expect(cleaned.properties.items.type).toBe('array');
+    expect(cleaned.properties.items.items.type).toBe('object');
+    expect(cleaned.properties.items.items.properties.tags.type).toBe('array');
+    expect(cleaned.properties.items.items.properties.tags.items).toEqual({ type: 'string', minLength: 1 });
+    expect(cleaned.properties.items.items.properties.priority).toEqual({
+      type: 'string',
+      enum: ['low', 'high', 'null'],
+      nullable: true,
+    });
+    expect(cleaned.properties.items.items.required).toEqual(['tags']);
+    expect(cleaned.properties.mode).toEqual({ type: 'string', enum: ['read', 'write'], minimum: 1, maximum: 10 });
+  });
+
+  it('resolves nested $ref within $defs and strips unresolved references', () => {
+    const dirty = {
+      type: 'object',
+      $defs: {
+        Coord: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] },
+      },
+      properties: {
+        start: { $ref: '#/$defs/Coord' },
+        end: { $ref: '#/$defs/Missing' },
+      },
+      required: ['start'],
+    };
+
+    const cleaned = cleanSchemaForGemini(dirty);
+    expect(JSON.stringify(cleaned)).not.toContain('$defs');
+    expect(JSON.stringify(cleaned)).not.toContain('$ref');
+    expect(cleaned.properties.start).toEqual({ type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] });
+    expect(cleaned.properties.end).toEqual({});
+    expect(cleaned.required).toEqual(['start']);
   });
 });

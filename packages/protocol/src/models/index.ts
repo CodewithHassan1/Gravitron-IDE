@@ -54,12 +54,61 @@ export type ProviderConnectionStatus =
   | 'unsupported_subscription_auth'
   | 'requires_attention';
 
+export type ProviderQuotaSyncStatus =
+  | 'idle'
+  | 'syncing'
+  | 'retrieved'
+  | 'partial'
+  | 'unavailable'
+  | 'exhausted'
+  | 'error';
+
+export interface ProviderQuotaGroup {
+  id: string;
+  label: string;
+  metric?: string;
+  unit?: string;
+  windowLabel?: string;
+  limit?: number;
+  used?: number;
+  remaining?: number;
+  remainingPercent?: number;
+  resetAt?: string;
+  exhausted?: boolean;
+  modelIds?: string[];
+  source: 'official_api' | 'runtime_error' | 'unavailable';
+}
+
+export interface ProviderExhaustedModelState {
+  resetAt?: string;
+  reason: string;
+  metric?: string;
+}
+
 export interface ProviderUsageSummary {
   summaryText: string;
   remainingRequests?: number;
   remainingTokens?: number;
   resetAt?: string;
-  source?: 'official_api' | 'unavailable';
+  source?: 'official_api' | 'runtime_error' | 'unavailable';
+  syncStatus?: ProviderQuotaSyncStatus;
+  lastSyncedAt?: number;
+  syncError?: string;
+  quotaGroups?: ProviderQuotaGroup[];
+  exhaustedModels?: Record<string, ProviderExhaustedModelState>;
+  fiveHourWindowStatus?: string;
+  weeklyWindowStatus?: string;
+  aiCreditsStatus?: string;
+  aiCreditsBalance?: number;
+}
+
+export interface ProviderVerificationState {
+  accountAuthenticated: boolean;
+  subscriptionTierStatus: 'verified' | 'consumer_restricted' | 'unverified' | 'not_connected';
+  gcpProjectVerified: boolean;
+  modelAccessStatus: 'verified' | 'unverified' | 'restricted' | 'not_connected';
+  quotaStatus: 'retrieved' | 'partial' | 'unavailable' | 'exhausted' | 'not_connected';
+  isTrialOrPromotional?: boolean;
 }
 
 export interface DiscoveredModelMetadata {
@@ -71,6 +120,10 @@ export interface DiscoveredModelMetadata {
   supportedGenerationMethods?: string[];
   available: boolean;
   unavailableReason?: string;
+  restrictionReason?: string;
+  quotaGroupId?: string;
+  quotaExhausted?: boolean;
+  quotaResetAt?: string;
 }
 
 export interface GoogleCloudProjectInfo {
@@ -78,6 +131,16 @@ export interface GoogleCloudProjectInfo {
   name?: string;
   geminiApiEnabled?: boolean;
   vertexAiEnabled?: boolean;
+}
+
+export interface ConnectedProviderAccountSummary {
+  accountIdentity: string;
+  organizationName?: string;
+  projectId?: string;
+  authMethod: ProviderAuthMethod;
+  availableModelCount: number;
+  lastValidatedAt?: number;
+  active: boolean;
 }
 
 export interface ProviderConnectionInfo {
@@ -92,10 +155,12 @@ export interface ProviderConnectionInfo {
   projectId?: string;
   organizationName?: string;
   subscription?: SubscriptionEntitlementInfo;
+  verificationState?: ProviderVerificationState;
   googleSubscriptionMatrix?: GoogleMatrixEntry[];
   availableModels: string[];
   discoveredModelsMeta?: DiscoveredModelMetadata[];
   eligibleProjects?: GoogleCloudProjectInfo[];
+  connectedAccounts?: ConnectedProviderAccountSummary[];
   usage?: ProviderUsageSummary;
   lastValidatedAt?: number;
   error?: string;
@@ -123,6 +188,7 @@ export interface ConnectProviderOAuthRequestPayload {
   projectId?: string;
   gatewayUrl?: string;
   gatewayAccessToken?: string;
+  loginHint?: string;
   /** Optional local loopback port or timeout override */
   timeoutMs?: number;
 }
@@ -135,6 +201,12 @@ export interface RefreshProviderModelsRequestPayload {
 
 export interface DisconnectProviderRequestPayload {
   providerType: CloudProviderId;
+  accountIdentity?: string;
+}
+
+export interface SwitchProviderAccountRequestPayload {
+  providerType: CloudProviderId;
+  accountIdentity: string;
 }
 
 /** @deprecated Gravitron does not sell AI subscriptions; retained only for legacy schema compatibility. */

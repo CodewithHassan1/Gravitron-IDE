@@ -1,46 +1,45 @@
-import { IService, ILifecycleService, IIpcService } from './IService';
-import { ServiceIds } from './ServiceIds';
-import {
-  AgentRuntime,
-  SpecialistRegistry,
-  verifyDelegationWithPublicKey,
-  DynamicSpecialistRouter,
-  ExecutionCheckpointStore,
-  MultiAgentOrchestrator,
-  createWorkspaceOrchestrator,
-} from '@ag/worker-ai';
-import type { DelegationContext } from '@ag/worker-ai';
 import { ProviderFactory } from '@ag/ai-providers';
+import {
+AgentProtocol,
+Channels,
+ProtocolVersion,
+ResponseEnvelope,
+type AccountEntitlements,
+type CloudProviderId,
+type ConnectProviderRequestPayload,
+type DisconnectProviderRequestPayload,
+type ProviderConnectionInfo,
+type RefreshProviderModelsRequestPayload
+} from '@ag/protocol';
+import type { DelegationContext } from '@ag/worker-ai';
+import {
+AgentRuntime,
+DynamicSpecialistRouter,
+ExecutionCheckpointStore,
+MultiAgentOrchestrator,
+SpecialistRegistry,
+createWorkspaceOrchestrator,
+verifyDelegationWithPublicKey,
+} from '@ag/worker-ai';
+import { randomUUID } from 'crypto';
 import { app } from 'electron';
 import * as path from 'path';
-import {
-  Channels,
-  AgentProtocol,
-  RequestEnvelope,
-  ResponseEnvelope,
-  ProtocolVersion,
-  type AccountEntitlements,
-  type CloudProviderId,
-  type ConnectProviderRequestPayload,
-  type DisconnectProviderRequestPayload,
-  type ProviderConnectionInfo,
-  type RefreshProviderModelsRequestPayload,
-} from '@ag/protocol';
 import { IpcContext } from '../ipc/IpcContext';
-import { WindowService } from './WindowService';
-import { IWorkspaceService } from './IWorkspaceService';
-import { IWorkspaceExecutionService } from './execution/IWorkspaceExecutionService';
 import { AgentCapabilityBridgeImpl } from './AgentCapabilityBridgeImpl';
-import { IntelligenceManager } from './IntelligenceManager';
-import { SecureCredentialStore } from './security/SecureCredentialStore';
-import {
-  ProviderAccountOAuthService,
-  type ProviderOAuthConnectOptions,
-} from './security/ProviderAccountOAuthService';
-import { AgentTimeoutSettingsStore } from './security/AgentTimeoutSettingsStore';
 import { ConfigService } from './ConfigService';
+import { IIpcService,ILifecycleService,IService } from './IService';
+import { IWorkspaceService } from './IWorkspaceService';
+import { IntelligenceManager } from './IntelligenceManager';
+import { ServiceIds } from './ServiceIds';
+import { WindowService } from './WindowService';
+import { IWorkspaceExecutionService } from './execution/IWorkspaceExecutionService';
 import { ModelManagerService } from './models/ModelManagerService';
-import { randomUUID } from 'crypto';
+import { AgentTimeoutSettingsStore } from './security/AgentTimeoutSettingsStore';
+import {
+ProviderAccountOAuthService,
+type ProviderOAuthConnectOptions,
+} from './security/ProviderAccountOAuthService';
+import { SecureCredentialStore } from './security/SecureCredentialStore';
 
 interface StartRequestPayload {
   workspaceId: string;
@@ -412,7 +411,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             resolvedProviderType,
             resolvedConfig,
             (agentEvent) => {
-              this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
+              this.emitAgentEvent(
+                resolvedProviderType,
+                credentialSource,
+                agentEvent,
+                sessionOptions?.model
+              );
             },
             delegation,
             agentId,
@@ -637,8 +641,16 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
                 if (pt === 'openai') {
                   await this.providerOAuthService.refreshOpenAIChatGPTToken(cred.refreshToken);
                 } else if (pt === 'gemini') {
+                  let gwUrl = payload?.gatewayUrl;
+                  if (!gwUrl) {
+                    try {
+                      gwUrl = this.getGatewayUrl();
+                    } catch {
+                      gwUrl = undefined;
+                    }
+                  }
                   await this.providerOAuthService.refreshGoogleOAuthToken(cred.refreshToken, {
-                    gatewayUrl: payload?.gatewayUrl,
+                    gatewayUrl: gwUrl,
                     gatewayAccessToken: payload?.gatewayAccessToken,
                   });
                 }
@@ -695,7 +707,28 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       {
         channel: Channels.Agent.DisconnectProviderRequest,
         handler: async (payload: DisconnectProviderRequestPayload, ctx: IpcContext) => {
-          const connections = this.credentialStore.disconnectProvider(payload.providerType);
+          const connections = this.credentialStore.disconnectProvider(
+            payload.providerType,
+            payload.accountIdentity
+          );
+          const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: connections,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.SwitchProviderAccountRequest,
+        handler: async (
+          payload: { providerType: 'gemini' | 'openai' | 'anthropic'; accountIdentity: string },
+          ctx: IpcContext
+        ) => {
+          const connections = this.credentialStore.switchProviderAccount(
+            payload.providerType,
+            payload.accountIdentity
+          );
           const response: ResponseEnvelope<ProviderConnectionInfo[]> = {
             version: ProtocolVersion.V1,
             requestId: ctx.requestId,
@@ -755,7 +788,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
               onSessionCreated: (s) => this.runtime.registerSession(s),
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
-                this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
+                this.emitAgentEvent(
+                  resolvedProviderType,
+                  credentialSource,
+                  agentEvent,
+                  sessionOptions?.model
+                );
               },
             },
           });
@@ -838,7 +876,12 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
               onSessionCreated: (s) => this.runtime.registerSession(s),
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
-                this.emitAgentEvent(resolvedProviderType, credentialSource, agentEvent);
+                this.emitAgentEvent(
+                  resolvedProviderType,
+                  credentialSource,
+                  agentEvent,
+                  sessionOptions?.model
+                );
               },
             },
           });
@@ -917,9 +960,10 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   private emitAgentEvent(
     providerType: AgentProtocol.SupportedProviderType,
     credentialSource: 'subscription' | 'byok' | 'local',
-    agentEvent: AgentProtocol.AgentEventEnvelope
+    agentEvent: AgentProtocol.AgentEventEnvelope,
+    modelId?: string
   ): void {
-    if (credentialSource === 'subscription' && providerType !== 'local') {
+    if (providerType !== 'local' && credentialSource !== 'local') {
       const payload = agentEvent.payload as any;
       const errText =
         payload?.type === AgentProtocol.AgentEventType.StateChanged &&
@@ -930,19 +974,33 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             : '';
 
       if (errText) {
-        if (/429|rate[_ ]?limit|usage_limit|insufficient_quota|quota|402/i.test(errText)) {
-          this.credentialStore.markProviderRuntimeStatus(
-            providerType,
-            'usage_limit_reached',
-            `${providerType} subscription usage limit reached: ${errText.slice(0, 180)}. Gravitron did NOT automatically fall back to paid API billing.`,
-            'Wait for quota reset, switch to another connected provider or Local Qwen3-4B, or explicitly connect a Developer API key in Settings.'
+        if (/429|rate[_ ]?limit|usage_limit|insufficient_quota|quota|402|RESOURCE_EXHAUSTED/i.test(errText)) {
+          const metricMatch = errText.match(/metric=([^\s\]]+)/i);
+          const resetMatch = errText.match(/resetAt=([^\s\]]+)/i);
+          const targetModel = modelId || this.credentialStore.getModel(providerType);
+          this.credentialStore.markModelQuotaExhausted(
+            providerType as CloudProviderId,
+            targetModel,
+            {
+              reason: `${providerType} quota limit reached (${errText.slice(0, 140)}).${
+                credentialSource === 'subscription'
+                  ? ' Gravitron did NOT fall back to paid API billing.'
+                  : ''
+              }`,
+              metric: metricMatch?.[1],
+              resetAt: resetMatch?.[1],
+              markProviderLimit: credentialSource === 'subscription',
+            }
           );
-        } else if (/401|unauthorized|invalid_token|token expired/i.test(errText)) {
+        } else if (
+          credentialSource === 'subscription' &&
+          /401|unauthorized|invalid_token|token expired/i.test(errText)
+        ) {
           this.credentialStore.markProviderRuntimeStatus(
-            providerType,
+            providerType as CloudProviderId,
             'auth_expired',
             `${providerType} subscription authorization expired: ${errText.slice(0, 180)}`,
-            `Reconnect your ${providerType} subscription account in Settings -> AI & Agents.`
+            `Reconnect your ${providerType} account in Settings -> AI & Agents.`
           );
         }
       }
@@ -1051,6 +1109,17 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
         if (storedBaseURL) {
           resolvedConfig.baseURL = storedBaseURL;
         }
+      }
+
+      if (!resolvedConfig.apiKey && !resolvedConfig.oauthAccessToken) {
+        // Explicit inline override was not supplied; enforce verified model availability & quota checks
+      }
+      const modelCheck = this.credentialStore.validateModelExecution(resolvedProviderType, modelToUse);
+      if (!modelCheck.allowed) {
+        throw new Error(
+          modelCheck.reason ||
+            `Model '${modelToUse}' is restricted or unavailable for ${resolvedProviderType}.`
+        );
       }
     }
 

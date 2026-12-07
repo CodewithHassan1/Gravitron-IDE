@@ -1,5 +1,5 @@
-import { AgentProtocol, IntelligenceProtocol } from '@ag/protocol';
-import { ToolImplementation, ToolResult } from '../AgentTool';
+import { AgentProtocol } from '@ag/protocol';
+import { ToolImplementation,ToolResult } from '../AgentTool';
 
 export class SearchWorkspaceTool implements ToolImplementation {
   public readonly definition = {

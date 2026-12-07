@@ -545,13 +545,22 @@ contextBridge.exposeInMainWorld('agApi', {
       const response = await ipcRenderer.invoke(Channels.Agent.CancelProviderOAuthRequest, envelope);
       return unwrapIpcResponse<{ cancelled: boolean }>(response);
     },
-    disconnectProvider: async (providerType: string) => {
-      const envelope: RequestEnvelope<{ providerType: string }> = {
+    disconnectProvider: async (providerType: string, accountIdentity?: string) => {
+      const envelope: RequestEnvelope<{ providerType: string; accountIdentity?: string }> = {
         version: ProtocolVersion.V1,
         requestId: crypto.randomUUID(),
-        payload: { providerType },
+        payload: { providerType, accountIdentity },
       };
       const response = await ipcRenderer.invoke(Channels.Agent.DisconnectProviderRequest, envelope);
+      return unwrapIpcResponse<any[]>(response);
+    },
+    switchProviderAccount: async (providerType: string, accountIdentity: string) => {
+      const envelope: RequestEnvelope<{ providerType: string; accountIdentity: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { providerType, accountIdentity },
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.SwitchProviderAccountRequest, envelope);
       return unwrapIpcResponse<any[]>(response);
     },
     setActiveUser: async (userId?: string | null) => {

@@ -166,4 +166,34 @@ describe('GoogleAiOAuthClient & brokered OAuth routes', () => {
       refreshToken: 'goog-refresh-token',
     });
   });
+
+  it('uses configured HTTPS /login callback redirect instead of ephemeral loopback URI when GOOGLE_AI_REDIRECT_URI is unset', async () => {
+    const app = Fastify();
+    const client = new GoogleAiOAuthClient({
+      clientId: 'google-web-client-id',
+      clientSecret: 'super-secret',
+      redirectUri: 'https://gateway.example.com/login',
+    });
+
+    registerGoogleAiOAuthRoutes(app, {
+      googleAiOAuth: client,
+      redis: createMemoryRedis(),
+      extractAuthenticatedUser: async () => ({ userId: 'user-1', orgId: 'org-1' }),
+    });
+
+    const startRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/google/ai/start',
+      payload: {
+        codeChallenge: 'pkce-challenge',
+        desktopCallbackUrl: 'http://127.0.0.1:54321/callback',
+      },
+    });
+    expect(startRes.statusCode).toBe(200);
+    const body = startRes.json();
+    expect(body.redirectUri).toBe('https://gateway.example.com/login');
+    const authUrl = new URL(body.authUrl);
+    expect(authUrl.searchParams.get('redirect_uri')).toBe('https://gateway.example.com/login');
+    expect(authUrl.searchParams.get('prompt')).toContain('select_account');
+  });
 });

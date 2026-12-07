@@ -69,10 +69,13 @@ export function registerGoogleAiOAuthRoutes(
       desktopCallbackUrl = body.desktopCallbackUrl;
     }
 
-    const configuredRedirect = googleAiOAuth.getDefaultRedirectUri();
+    const configuredRedirect = googleAiOAuth.getDefaultRedirectUri().trim();
     const configuredDesktopRedirect =
       process.env.GOOGLE_AI_REDIRECT_URI?.trim() ||
-      (configuredRedirect.endsWith('/desktop-callback') ? configuredRedirect : '');
+      (configuredRedirect.startsWith('http') &&
+      (configuredRedirect.endsWith('/desktop-callback') || configuredRedirect.endsWith('/login'))
+        ? configuredRedirect
+        : '');
 
     const effectiveRedirectUri = (
       (typeof body.redirectUri === 'string' ? body.redirectUri.trim() : '') ||
