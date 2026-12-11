@@ -23,6 +23,8 @@ verifyDelegationWithPublicKey,
 } from '@ag/worker-ai';
 import { randomUUID } from 'crypto';
 import { app } from 'electron';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { IpcContext } from '../ipc/IpcContext';
 import { AgentCapabilityBridgeImpl } from './AgentCapabilityBridgeImpl';
@@ -35,11 +37,19 @@ import { WindowService } from './WindowService';
 import { IWorkspaceExecutionService } from './execution/IWorkspaceExecutionService';
 import { ModelManagerService } from './models/ModelManagerService';
 import { AgentTimeoutSettingsStore } from './security/AgentTimeoutSettingsStore';
+import { AgentCheckpointService } from './security/AgentCheckpointService';
+import {
+  ExecutionPolicyService,
+  resolveCanonicalWorkspace,
+} from './security/ExecutionPolicyService';
+import { AgentTaskRecoveryStore } from './security/AgentTaskRecoveryStore';
 import {
 ProviderAccountOAuthService,
 type ProviderOAuthConnectOptions,
 } from './security/ProviderAccountOAuthService';
 import { SecureCredentialStore } from './security/SecureCredentialStore';
+import type { SkillsService } from './SkillsService';
+import type { AgentHooksService } from './security/AgentHooksService';
 
 interface StartRequestPayload {
   workspaceId: string;
@@ -67,11 +77,17 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
   ];
   private runtime: AgentRuntime;
   private windowService: WindowService;
+  private workspaceService: IWorkspaceService;
   private credentialStore: SecureCredentialStore;
   private providerOAuthService: ProviderAccountOAuthService;
   private timeoutSettingsStore: AgentTimeoutSettingsStore;
+  private checkpointService: AgentCheckpointService;
+  private executionPolicyService: ExecutionPolicyService;
+  private taskRecoveryStore: AgentTaskRecoveryStore;
   private configService?: ConfigService;
   private modelManagerService?: ModelManagerService;
+  private skillsService?: SkillsService;
+  private hooksService?: AgentHooksService;
   private cachedEntitlements: AccountEntitlements | null = null;
   private capabilityBridge: AgentCapabilityBridgeImpl;
   private routerConnected = false;
@@ -89,19 +105,45 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
     credentialStore?: SecureCredentialStore,
     timeoutSettingsStore?: AgentTimeoutSettingsStore,
     configService?: ConfigService,
-    modelManagerService?: ModelManagerService
+    modelManagerService?: ModelManagerService,
+    checkpointBaseDir?: string,
+    executionPolicyService?: ExecutionPolicyService,
+    taskRecoveryBaseDir?: string,
+    skillsService?: SkillsService,
+    hooksService?: AgentHooksService
   ) {
     this.configService = configService;
     this.modelManagerService = modelManagerService;
+    this.skillsService = skillsService;
+    this.hooksService = hooksService;
+    this.workspaceService = workspaceService;
+    this.windowService = windowService;
     this.timeoutSettingsStore = timeoutSettingsStore || new AgentTimeoutSettingsStore();
+    this.checkpointService = new AgentCheckpointService(
+      checkpointBaseDir || this.getRunCheckpointDir()
+    );
+    this.executionPolicyService =
+      executionPolicyService || new ExecutionPolicyService(this.getPolicyDir());
+    this.taskRecoveryStore = new AgentTaskRecoveryStore(
+      taskRecoveryBaseDir || this.getTaskRecoveryDir()
+    );
+    try {
+      new ExecutionCheckpointStore(this.getCheckpointDir()).markInterruptedOnStartup();
+    } catch {
+      // Non-fatal startup scan
+    }
     this.capabilityBridge = new AgentCapabilityBridgeImpl(
       workspaceService,
       workspaceExecutionService,
       intelligenceManager,
-      this.timeoutSettingsStore
+      this.timeoutSettingsStore,
+      this.checkpointService,
+      (checkpoint, agentId, workspaceId) => {
+        this.broadcastCheckpointUpdate(checkpoint, agentId, workspaceId);
+      },
+      this.executionPolicyService
     );
     this.runtime = new AgentRuntime({ capabilityBridge: this.capabilityBridge });
-    this.windowService = windowService;
     this.credentialStore = credentialStore || new SecureCredentialStore();
     this.providerOAuthService = new ProviderAccountOAuthService(
       this.credentialStore,
@@ -404,10 +446,57 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             credentialSource,
           } = await this.prepareExecutionContext(payload);
 
+          const effectiveAgentId = agentId || randomUUID();
+          this.checkpointService.beginRun({
+            checkpointId: effectiveAgentId,
+            workspaceId,
+            agentId: effectiveAgentId,
+            objective: prompt,
+          });
+          this.taskRecoveryStore.saveTask({
+            taskId: effectiveAgentId,
+            agentId: effectiveAgentId,
+            workspaceId,
+            conversationId,
+            objective: prompt,
+            state: AgentProtocol.AgentState.Planning,
+            resumable: false,
+            completedToolCalls: [],
+            conversationHistory: [{ role: 'user', content: prompt }],
+            checkpointId: effectiveAgentId,
+            iterationCount: 0,
+            maxIterations:
+              typeof sessionOptions?.maxIterations === 'number' ? sessionOptions.maxIterations : 25,
+            continuationCount:
+              typeof sessionOptions?.continuationCount === 'number'
+                ? sessionOptions.continuationCount
+                : 0,
+            maxContinuations:
+              typeof sessionOptions?.maxContinuations === 'number'
+                ? sessionOptions.maxContinuations
+                : 3,
+            providerType: resolvedProviderType,
+            model: sessionOptions?.model,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+
+          let effectivePrompt = prompt;
+          if (this.skillsService) {
+            try {
+              const skillCtx = await this.skillsService.getActiveSkillsContext(workspaceId);
+              if (skillCtx.contextBlock) {
+                effectivePrompt = `${skillCtx.contextBlock}\n\nUser Request:\n${prompt}`;
+              }
+            } catch {
+              // Do not block agent run if skills directory is unreadable
+            }
+          }
+
           const createdAgentId = this.runtime.startAgent(
             workspaceId,
             conversationId,
-            prompt,
+            effectivePrompt,
             resolvedProviderType,
             resolvedConfig,
             (agentEvent) => {
@@ -419,7 +508,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
               );
             },
             delegation,
-            agentId,
+            effectiveAgentId,
             sessionOptions
           );
 
@@ -435,6 +524,7 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
         channel: Channels.Agent.CancelRequest,
         handler: async (payload: { agentId: string }, ctx: IpcContext) => {
           this.runtime.cancelAgent(payload.agentId);
+          this.executionPolicyService.endSession(payload.agentId);
 
           const response: ResponseEnvelope<void> = {
             version: ProtocolVersion.V1,
@@ -447,14 +537,47 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       {
         channel: Channels.Agent.ApproveToolRequest,
         handler: async (
-          payload: { agentId: string; approvalId: string; toolCallId: string; approved: boolean },
+          payload: {
+            agentId: string;
+            approvalId: string;
+            toolCallId: string;
+            approved: boolean;
+            scope?: AgentProtocol.ApprovalDecisionScope;
+          },
           ctx: IpcContext
         ) => {
+          if (!payload?.agentId || !payload?.approvalId || !payload?.toolCallId) {
+            throw new Error('agentId, approvalId, and toolCallId are required');
+          }
+
+          const pending = this.runtime.getPendingApproval(payload.agentId);
+          if (
+            !pending ||
+            pending.approvalId !== payload.approvalId ||
+            pending.toolCallId !== payload.toolCallId
+          ) {
+            throw new Error(
+              'No matching active pending approval for this agent session (forged or stale approval rejected).'
+            );
+          }
+
+          const workspacePath = await this.resolveWorkspacePathForPolicy(pending.workspaceId);
+          const category = pending.riskCategory || 'terminal_execute';
+          const applied = this.executionPolicyService.applyApprovalDecision({
+            workspacePath,
+            sessionId: payload.agentId,
+            category,
+            destructive: Boolean(pending.destructive),
+            approved: Boolean(payload.approved),
+            scope: payload.scope,
+          });
+
           this.runtime.approveTool(
             payload.agentId,
             payload.approvalId,
             payload.toolCallId,
-            payload.approved
+            applied.effectiveApproved,
+            applied.appliedScope
           );
 
           const response: ResponseEnvelope<void> = {
@@ -766,6 +889,14 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
 
           const agentId = payload.agentId || randomUUID();
           const runId = randomUUID();
+          this.checkpointService.beginRun({
+            checkpointId: runId,
+            workspaceId: payload.workspaceId,
+            agentId,
+            runId,
+            objective: payload.prompt,
+          });
+          this.checkpointService.registerAgentAlias(agentId, runId);
           const provider = ProviderFactory.createProvider(resolvedProviderType, resolvedConfig);
           const orchestrator = createWorkspaceOrchestrator({
             checkpointDir: this.getCheckpointDir(),
@@ -785,7 +916,10 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
                 mcpConnected: this.routerConnected,
                 specialistRegistry: this.runtime.getSpecialistRegistry(),
               },
-              onSessionCreated: (s) => this.runtime.registerSession(s),
+              onSessionCreated: (s) => {
+                this.checkpointService.registerAgentAlias(s.id, runId);
+                this.runtime.registerSession(s);
+              },
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
                 this.emitAgentEvent(
@@ -840,6 +974,32 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           if (!existing) {
             throw new Error(`Orchestration run '${payload.runId}' not found`);
           }
+          if (existing.phase === 'completed') {
+            throw new Error(`Orchestration run '${payload.runId}' is already completed.`);
+          }
+          if (!existing.resumable) {
+            throw new Error(
+              `Orchestration run '${payload.runId}' is not safely resumable (phase: ${existing.phase}).`
+            );
+          }
+          if (!fs.existsSync(existing.workspaceId)) {
+            throw new Error(
+              `Cannot resume orchestration '${payload.runId}': workspace '${existing.workspaceId}' no longer exists.`
+            );
+          }
+          if (this.executionPolicyService.isPolicyStoreCorrupt()) {
+            throw new Error(
+              'Execution policy store is corrupted (fail-closed). Reset workspace trust policy before resuming.'
+            );
+          }
+
+          // Expire stale session grants for old parent & child agent sessions before resuming
+          this.executionPolicyService.endSession(existing.agentId);
+          for (const sub of existing.subtasks) {
+            if (sub.assignedAgentId) {
+              this.executionPolicyService.endSession(sub.assignedAgentId);
+            }
+          }
 
           const {
             resolvedProviderType,
@@ -854,6 +1014,14 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           });
 
           const agentId = payload.agentId || existing.agentId || randomUUID();
+          this.checkpointService.beginRun({
+            checkpointId: payload.runId,
+            workspaceId: existing.workspaceId,
+            agentId,
+            runId: payload.runId,
+            objective: payload.prompt || existing.objective,
+          });
+          this.checkpointService.registerAgentAlias(agentId, payload.runId);
           const provider = ProviderFactory.createProvider(resolvedProviderType, resolvedConfig);
           const orchestrator = createWorkspaceOrchestrator({
             checkpointDir: this.getCheckpointDir(),
@@ -873,7 +1041,10 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
                 mcpConnected: this.routerConnected,
                 specialistRegistry: this.runtime.getSpecialistRegistry(),
               },
-              onSessionCreated: (s) => this.runtime.registerSession(s),
+              onSessionCreated: (s) => {
+                this.checkpointService.registerAgentAlias(s.id, payload.runId);
+                this.runtime.registerSession(s);
+              },
               onSessionFinished: (id) => this.runtime.unregisterSession(id),
               emitEvent: (agentEvent) => {
                 this.emitAgentEvent(
@@ -950,11 +1121,638 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
           return response;
         },
       },
+      {
+        channel: Channels.Agent.RetryOrchestrationSubtaskRequest,
+        handler: async (
+          payload: StartRequestPayload & { runId: string; subtaskId: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.runId || !payload?.subtaskId) {
+            throw new Error('runId and subtaskId are required to retry an orchestration subtask');
+          }
+          const store = new ExecutionCheckpointStore(this.getCheckpointDir());
+          const existing = store.loadRun(payload.runId);
+          if (!existing) {
+            throw new Error(`Orchestration run '${payload.runId}' not found`);
+          }
+          if (existing.phase === 'completed') {
+            throw new Error(`Orchestration run '${payload.runId}' is already completed.`);
+          }
+          if (!fs.existsSync(existing.workspaceId)) {
+            throw new Error(
+              `Cannot retry subtask '${payload.subtaskId}': workspace '${existing.workspaceId}' no longer exists.`
+            );
+          }
+          if (this.executionPolicyService.isPolicyStoreCorrupt()) {
+            throw new Error(
+              'Execution policy store is corrupted (fail-closed). Reset workspace trust policy before retrying.'
+            );
+          }
+          const targetSub = existing.subtasks.find((s) => s.id === payload.subtaskId);
+          if (!targetSub) {
+            throw new Error(`Subtask '${payload.subtaskId}' not found in run '${payload.runId}'`);
+          }
+          if (targetSub.status === 'completed') {
+            throw new Error(`Subtask '${payload.subtaskId}' is already completed and cannot be rerun.`);
+          }
+          if (targetSub.status === 'failed' && targetSub.retryableFailure === false) {
+            throw new Error(
+              `Subtask '${payload.subtaskId}' failed with a non-retryable error (${targetSub.failureCategory || 'policy/auth'}).`
+            );
+          }
+
+          // Expire stale session grants for parent and target child before retry
+          this.executionPolicyService.endSession(existing.agentId);
+          if (targetSub.assignedAgentId) {
+            this.executionPolicyService.endSession(targetSub.assignedAgentId);
+          }
+
+          const {
+            resolvedProviderType,
+            resolvedConfig,
+            sessionOptions,
+            delegation,
+            credentialSource,
+          } = await this.prepareExecutionContext({
+            ...payload,
+            workspaceId: payload.workspaceId || existing.workspaceId,
+            prompt: payload.prompt || existing.objective,
+          });
+
+          const agentId = payload.agentId || existing.agentId || randomUUID();
+          this.checkpointService.registerAgentAlias(agentId, payload.runId);
+          const provider = ProviderFactory.createProvider(resolvedProviderType, resolvedConfig);
+          const orchestrator = createWorkspaceOrchestrator({
+            checkpointDir: this.getCheckpointDir(),
+            router: this.sharedRouter,
+            sessionCtx: {
+              workspaceId: existing.workspaceId,
+              delegation,
+              providerType: resolvedProviderType,
+              providerConfig: resolvedConfig,
+              provider,
+              toolRegistry: this.runtime.getToolRegistry(),
+              capabilityBridge: this.capabilityBridge,
+              sessionOptions,
+              routingContext: {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              onSessionCreated: (s) => {
+                this.checkpointService.registerAgentAlias(s.id, payload.runId);
+                this.runtime.registerSession(s);
+              },
+              onSessionFinished: (id) => this.runtime.unregisterSession(id),
+              emitEvent: (agentEvent) => {
+                this.emitAgentEvent(
+                  resolvedProviderType,
+                  credentialSource,
+                  agentEvent,
+                  sessionOptions?.model
+                );
+              },
+            },
+          });
+
+          this.orchestrators.set(payload.runId, orchestrator);
+          orchestrator
+            .retrySubtask(
+              payload.runId,
+              payload.subtaskId,
+              {
+                providerType: resolvedProviderType,
+                isLocalOnly: resolvedProviderType === 'local',
+                mcpConnected: this.routerConnected,
+                specialistRegistry: this.runtime.getSpecialistRegistry(),
+              },
+              agentId
+            )
+            .catch((err) => {
+              console.error(
+                `Orchestration subtask retry ${payload.runId}/${payload.subtaskId} failed:`,
+                err
+              );
+            });
+
+          const response: ResponseEnvelope<{
+            agentId: string;
+            runId: string;
+            subtaskId: string;
+          }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { agentId, runId: payload.runId, subtaskId: payload.subtaskId },
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ListRunCheckpointsRequest,
+        handler: async (payload: { workspaceId?: string } | undefined, ctx: IpcContext) => {
+          const checkpoints = this.checkpointService.listCheckpoints(payload?.workspaceId);
+          const response: ResponseEnvelope<AgentProtocol.AgentRunCheckpoint[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: checkpoints,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.GetRunCheckpointRequest,
+        handler: async (payload: { checkpointId: string }, ctx: IpcContext) => {
+          if (!payload?.checkpointId || typeof payload.checkpointId !== 'string') {
+            throw new Error('checkpointId is required');
+          }
+          const checkpoint = this.checkpointService.getCheckpoint(payload.checkpointId);
+          const response: ResponseEnvelope<AgentProtocol.AgentRunCheckpoint | null> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: checkpoint,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.RevertCheckpointRequest,
+        handler: async (
+          payload: { checkpointId: string; workspaceId: string; filePath?: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.checkpointId || !payload?.workspaceId) {
+            throw new Error('checkpointId and workspaceId are required to revert checkpoint');
+          }
+          let workspaceRoot: string | undefined;
+          if (typeof (this.workspaceService as any)?.workspaceInfo === 'function') {
+            try {
+              const info = await (this.workspaceService as any).workspaceInfo(payload.workspaceId);
+              if (info?.path && !info.isFile) {
+                workspaceRoot = info.path;
+              }
+            } catch {
+              // Fall back to registered workspace write handler if workspaceInfo unavailable in test mocks
+            }
+          }
+          const writeHandler = this.workspaceService
+            .registerHandlers()
+            .find((h) => h.channel === Channels.Workspace.WriteFile)?.handler;
+          const updated = await this.checkpointService.revertCheckpoint({
+            checkpointId: payload.checkpointId,
+            workspaceId: payload.workspaceId,
+            workspaceRoot,
+            filePath: payload.filePath,
+            restoreExistingFile: writeHandler
+              ? async (relPath, content) => {
+                  await writeHandler(
+                    {
+                      workspaceId: payload.workspaceId,
+                      path: relPath,
+                      content,
+                    },
+                    ctx
+                  );
+                }
+              : undefined,
+          });
+          this.broadcastCheckpointUpdate(updated, updated.agentId, updated.workspaceId);
+          const response: ResponseEnvelope<AgentProtocol.AgentRunCheckpoint> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.AcceptCheckpointRequest,
+        handler: async (
+          payload: { checkpointId: string; workspaceId: string; filePath?: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.checkpointId || !payload?.workspaceId) {
+            throw new Error('checkpointId and workspaceId are required to accept checkpoint');
+          }
+          const updated = this.checkpointService.acceptCheckpoint({
+            checkpointId: payload.checkpointId,
+            workspaceId: payload.workspaceId,
+            filePath: payload.filePath,
+          });
+          this.broadcastCheckpointUpdate(updated, updated.agentId, updated.workspaceId);
+          const response: ResponseEnvelope<AgentProtocol.AgentRunCheckpoint> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.GetWorkspacePolicyRequest,
+        handler: async (
+          payload: { workspaceId: string; sessionId?: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.workspaceId || typeof payload.workspaceId !== 'string') {
+            throw new Error('workspaceId is required');
+          }
+          const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const policy = this.executionPolicyService.getWorkspacePolicy(
+            workspacePath,
+            payload.sessionId
+          );
+          const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: policy,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.SetWorkspaceTrustRequest,
+        handler: async (
+          payload: { workspaceId: string; trustState: AgentProtocol.WorkspaceTrustState },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.workspaceId || typeof payload.workspaceId !== 'string') {
+            throw new Error('workspaceId is required');
+          }
+          const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const updated = this.executionPolicyService.setWorkspaceTrust(
+            workspacePath,
+            payload.trustState
+          );
+          const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.SetWorkspaceIsolationModeRequest,
+        handler: async (
+          payload: { workspaceId: string; isolationMode: AgentProtocol.WorkspaceIsolationMode },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.workspaceId || typeof payload.workspaceId !== 'string') {
+            throw new Error('workspaceId is required');
+          }
+          const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const updated = this.executionPolicyService.setWorkspaceIsolationMode(
+            workspacePath,
+            payload.isolationMode
+          );
+          const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.SetToolPermissionRequest,
+        handler: async (
+          payload: {
+            workspaceId: string;
+            category: AgentProtocol.ToolPermissionCategory;
+            rule: AgentProtocol.ToolPermissionRule;
+            sessionId?: string;
+          },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.workspaceId || !payload?.category || !payload?.rule) {
+            throw new Error('workspaceId, category, and rule are required');
+          }
+          const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const updated = this.executionPolicyService.setToolPermission(
+            workspacePath,
+            payload.category,
+            payload.rule,
+            payload.sessionId
+          );
+          const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.RevokeWorkspacePermissionsRequest,
+        handler: async (
+          payload: { workspaceId: string; revokeTrust?: boolean; sessionId?: string },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.workspaceId || typeof payload.workspaceId !== 'string') {
+            throw new Error('workspaceId is required');
+          }
+          const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const updated = this.executionPolicyService.revokeWorkspacePermissions(workspacePath, {
+            revokeTrust: Boolean(payload.revokeTrust),
+            sessionId: payload.sessionId,
+          });
+          const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: updated,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ListExecutionAuditRequest,
+        handler: async (
+          payload: AgentProtocol.ExecutionAuditQuery | undefined,
+          ctx: IpcContext
+        ) => {
+          const query = payload ? { ...payload } : {};
+          if (query.workspaceId) {
+            query.workspaceId = await this.resolveWorkspacePathForPolicy(query.workspaceId);
+          }
+          const entries = this.executionPolicyService.listAuditEvents(query);
+          const response: ResponseEnvelope<AgentProtocol.ExecutionAuditEntry[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: entries,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ListRecoverableTasksRequest,
+        handler: async (payload: { workspaceId?: string } | undefined, ctx: IpcContext) => {
+          const workspacePath = payload?.workspaceId
+            ? await this.resolveWorkspacePathForPolicy(payload.workspaceId)
+            : undefined;
+          const tasks = this.taskRecoveryStore.listTasks(workspacePath);
+          const response: ResponseEnvelope<AgentProtocol.AgentTaskRecoveryRecord[]> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: tasks,
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.DismissRecoverableTaskRequest,
+        handler: async (payload: { taskId: string }, ctx: IpcContext) => {
+          if (!payload?.taskId || typeof payload.taskId !== 'string') {
+            throw new Error('taskId is required');
+          }
+          const dismissed = this.taskRecoveryStore.dismissTask(payload.taskId);
+          const response: ResponseEnvelope<{ dismissed: boolean }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { dismissed },
+          };
+          return response;
+        },
+      },
+      {
+        channel: Channels.Agent.ResumeTaskRequest,
+        handler: async (
+          payload: {
+            taskId: string;
+            accessToken?: string;
+            orgId?: string;
+            maxIterations?: number;
+          },
+          ctx: IpcContext
+        ) => {
+          if (!payload?.taskId || typeof payload.taskId !== 'string') {
+            throw new Error('taskId is required to resume a task');
+          }
+          const record = this.taskRecoveryStore.getTask(payload.taskId);
+          if (!record) {
+            throw new Error(`Recoverable task '${payload.taskId}' was not found.`);
+          }
+          if (!record.resumable) {
+            throw new Error(
+              `Task '${payload.taskId}' is not safely resumable (state: ${record.state}, stopReason: ${record.stopReason || 'none'}).`
+            );
+          }
+          if (record.continuationCount >= record.maxContinuations) {
+            throw new Error(
+              `Task '${payload.taskId}' has reached its maximum continuation budget (${record.maxContinuations}).`
+            );
+          }
+
+          // Revalidate workspace identity, trust/policy integrity, and expire stale session grants
+          const workspacePath = await this.resolveWorkspacePathForPolicy(record.workspaceId);
+          const resolvedWs = resolveCanonicalWorkspace(workspacePath);
+          if (!resolvedWs.pathValid) {
+            throw new Error(
+              resolvedWs.warning ||
+                `Cannot resume task: workspace '${record.workspaceId}' is missing or invalid.`
+            );
+          }
+          if (this.executionPolicyService.isPolicyStoreCorrupt()) {
+            throw new Error(
+              'Cannot resume task: stored execution policy is malformed; failing closed.'
+            );
+          }
+          this.executionPolicyService.endSession(record.agentId);
+
+          const nextContinuation = record.continuationCount + 1;
+          const completedSteps = (record.plan?.steps || []).filter(
+            (s) => s.status === 'completed' || s.status === 'skipped'
+          );
+          const remainingSteps = (record.plan?.steps || []).filter(
+            (s) => s.status !== 'completed' && s.status !== 'skipped'
+          );
+          const completedToolsSummary =
+            record.completedToolCalls.length > 0
+              ? record.completedToolCalls
+                  .filter((t) => t.outcome === 'executed')
+                  .slice(-15)
+                  .map((t) => `- ${t.toolName} (${t.toolCallId}): ${t.resourceSummary}`)
+                  .join('\n')
+              : 'None recorded.';
+
+          const resumePrompt = [
+            `Resume interrupted task (continuation ${nextContinuation}/${record.maxContinuations}).`,
+            `Original user objective: ${record.objective}`,
+            completedSteps.length > 0
+              ? `Completed plan steps (DO NOT restart or duplicate):\n${completedSteps
+                  .map((s) => `- [completed] ${s.id}: ${s.description}`)
+                  .join('\n')}`
+              : '',
+            remainingSteps.length > 0
+              ? `Remaining unfinished steps:\n${remainingSteps
+                  .map((s) => `- [${s.status}] ${s.id}: ${s.description}`)
+                  .join('\n')}`
+              : 'Inspect current workspace state and finish any remaining unverified work.',
+            `Already-completed tool operations (DO NOT blindly replay):\n${completedToolsSummary}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const {
+            resolvedProviderType,
+            resolvedConfig,
+            sessionOptions,
+            delegation,
+            credentialSource,
+          } = await this.prepareExecutionContext({
+            workspaceId: record.workspaceId,
+            conversationId: record.conversationId,
+            prompt: resumePrompt,
+            providerType: record.providerType,
+            model: record.model,
+            accessToken: payload.accessToken,
+            orgId: payload.orgId,
+            options: {
+              maxIterations: payload.maxIterations || record.maxIterations || 25,
+              continuationCount: nextContinuation,
+              maxContinuations: record.maxContinuations,
+              initialPlan: record.plan,
+              completedToolCalls: record.completedToolCalls,
+              priorMessages: record.conversationHistory,
+            },
+          });
+
+          const newAgentId = randomUUID();
+          if (record.checkpointId) {
+            this.checkpointService.registerAgentAlias(newAgentId, record.checkpointId);
+          } else {
+            this.checkpointService.beginRun({
+              checkpointId: newAgentId,
+              workspaceId: record.workspaceId,
+              agentId: newAgentId,
+              objective: record.objective,
+            });
+          }
+
+          // Mark superseded task record as non-resumable and create the active resumed task record
+          this.taskRecoveryStore.saveTask({
+            ...record,
+            resumable: false,
+            recoveryReason: `Resumed as session ${newAgentId} (continuation ${nextContinuation}/${record.maxContinuations}).`,
+          });
+
+          this.taskRecoveryStore.saveTask({
+            taskId: newAgentId,
+            agentId: newAgentId,
+            workspaceId: record.workspaceId,
+            conversationId: record.conversationId,
+            objective: record.objective,
+            state: AgentProtocol.AgentState.Planning,
+            resumable: false,
+            plan: record.plan,
+            completedToolCalls: record.completedToolCalls,
+            conversationHistory: record.conversationHistory,
+            checkpointId: record.checkpointId || newAgentId,
+            iterationCount: 0,
+            maxIterations: sessionOptions.maxIterations || 25,
+            continuationCount: nextContinuation,
+            maxContinuations: record.maxContinuations,
+            providerType: resolvedProviderType,
+            model: sessionOptions.model,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+
+          const createdAgentId = this.runtime.startAgent(
+            record.workspaceId,
+            record.conversationId,
+            resumePrompt,
+            resolvedProviderType,
+            resolvedConfig,
+            (agentEvent) => {
+              this.emitAgentEvent(
+                resolvedProviderType,
+                credentialSource,
+                agentEvent,
+                sessionOptions?.model
+              );
+            },
+            delegation,
+            newAgentId,
+            sessionOptions
+          );
+
+          const response: ResponseEnvelope<{ agentId: string; taskId: string }> = {
+            version: ProtocolVersion.V1,
+            requestId: ctx.requestId,
+            payload: { agentId: createdAgentId, taskId: createdAgentId },
+          };
+          return response;
+        },
+      },
     ];
   }
 
+  private getTaskRecoveryDir(): string {
+    try {
+      return path.join(app.getPath('userData'), 'agent-task-recovery');
+    } catch {
+      return path.join(os.tmpdir(), 'ag-task-recovery');
+    }
+  }
+
+  private getPolicyDir(): string {
+    try {
+      return app.getPath('userData');
+    } catch {
+      return path.join(os.tmpdir(), 'ag-execution-policy');
+    }
+  }
+
+  private async resolveWorkspacePathForPolicy(workspaceId: string): Promise<string> {
+    if (typeof (this.workspaceService as any)?.workspaceInfo === 'function') {
+      try {
+        const info = await (this.workspaceService as any).workspaceInfo(workspaceId);
+        if (info?.path && typeof info.path === 'string') {
+          return info.path;
+        }
+      } catch {
+        // Fall through to workspaceId
+      }
+    }
+    return workspaceId;
+  }
+
   private getCheckpointDir(): string {
-    return path.join(app.getPath('userData'), 'agent-checkpoints');
+    try {
+      return path.join(app.getPath('userData'), 'agent-checkpoints');
+    } catch {
+      return path.join(os.tmpdir(), 'ag-agent-checkpoints');
+    }
+  }
+
+  private getRunCheckpointDir(): string {
+    try {
+      return path.join(app.getPath('userData'), 'agent-run-checkpoints');
+    } catch {
+      return path.join(os.tmpdir(), 'ag-run-checkpoints');
+    }
+  }
+
+  private broadcastCheckpointUpdate(
+    checkpoint: AgentProtocol.AgentRunCheckpoint,
+    agentId: string,
+    workspaceId: string
+  ): void {
+    const event: AgentProtocol.AgentEventEnvelope = {
+      eventId: randomUUID(),
+      agentId,
+      workspaceId,
+      sequence: Date.now(),
+      timestamp: Date.now(),
+      type: AgentProtocol.AgentEventType.CheckpointUpdated,
+      payload: {
+        type: AgentProtocol.AgentEventType.CheckpointUpdated,
+        agentId,
+        checkpoint,
+      },
+    };
+    this.windowService.broadcast(Channels.Agent.OnEvent, event);
   }
 
   private emitAgentEvent(
@@ -1006,6 +1804,214 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       }
     }
     this.windowService.broadcast(Channels.Agent.OnEvent, agentEvent);
+
+    const resolvedCheckpointId = this.checkpointService.resolveCheckpointId(agentEvent.agentId);
+    const isChildSession = resolvedCheckpointId !== agentEvent.agentId;
+    if (agentEvent.type === AgentProtocol.AgentEventType.PlanUpdated) {
+      const planPayload = agentEvent.payload as AgentProtocol.PlanUpdatedEvent;
+      if (planPayload?.plan) {
+        const existingTask = this.taskRecoveryStore.getTask(agentEvent.agentId);
+        if (!isChildSession || existingTask) {
+          const updated = this.checkpointService.updatePlan(
+            resolvedCheckpointId,
+            agentEvent.workspaceId,
+            planPayload.plan
+          );
+          this.broadcastCheckpointUpdate(updated, updated.agentId, agentEvent.workspaceId);
+        }
+        if (existingTask) {
+          this.taskRecoveryStore.saveTask({
+            ...existingTask,
+            plan: planPayload.plan,
+          });
+        }
+      }
+    } else if (agentEvent.type === AgentProtocol.AgentEventType.StateChanged) {
+      const statePayload = agentEvent.payload as AgentProtocol.StateChangedEvent;
+      if (
+        statePayload.state === AgentProtocol.AgentState.Completed ||
+        statePayload.state === AgentProtocol.AgentState.Failed ||
+        statePayload.state === AgentProtocol.AgentState.Cancelled
+      ) {
+        this.executionPolicyService.endSession(agentEvent.agentId);
+      }
+      const existingTask = this.taskRecoveryStore.getTask(agentEvent.agentId);
+      if (existingTask) {
+        const snap = this.runtime.getSnapshot(agentEvent.agentId);
+        const history = (snap?.displayMessages || [])
+          .filter(
+            (m) =>
+              (m.role === 'user' || m.role === 'assistant') &&
+              typeof m.content === 'string' &&
+              m.content.trim().length > 0
+          )
+          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+        this.taskRecoveryStore.saveTask({
+          ...existingTask,
+          state: statePayload.state,
+          stopReason: statePayload.stopReason ?? existingTask.stopReason,
+          resumable:
+            statePayload.resumable !== undefined
+              ? statePayload.resumable
+              : statePayload.state === AgentProtocol.AgentState.Cancelled,
+          recoveryReason: statePayload.reason || existingTask.recoveryReason,
+          plan: snap?.plan || existingTask.plan,
+          completedToolCalls: snap?.completedToolCalls || existingTask.completedToolCalls,
+          conversationHistory: history.length > 0 ? history : existingTask.conversationHistory,
+          iterationCount: statePayload.iterationCount ?? existingTask.iterationCount,
+          maxIterations: statePayload.maxIterations ?? existingTask.maxIterations,
+          continuationCount: statePayload.continuationCount ?? existingTask.continuationCount,
+          maxContinuations: statePayload.maxContinuations ?? existingTask.maxContinuations,
+        });
+      }
+      if (!isChildSession || existingTask) {
+        if (statePayload.state === AgentProtocol.AgentState.Completed) {
+          const snapshot = this.runtime.getSnapshot(agentEvent.agentId);
+          const lastAssistant = snapshot?.displayMessages
+            ?.filter((m) => m.role === 'assistant' && m.content?.trim())
+            .slice(-1)[0]?.content;
+          const finalized = this.checkpointService.finalizeRun(
+            resolvedCheckpointId,
+            agentEvent.workspaceId,
+            'completed',
+            lastAssistant || statePayload.reason
+          );
+          if (finalized) {
+            this.broadcastCheckpointUpdate(finalized, agentEvent.agentId, agentEvent.workspaceId);
+          }
+          if (this.hooksService) {
+            void this.hooksService
+              .dispatchEvent({
+                event: 'on_task_complete',
+                workspacePath: agentEvent.workspaceId,
+                detail: lastAssistant || statePayload.reason || 'Task completed',
+              })
+              .catch(() => {});
+          }
+        } else if (statePayload.state === AgentProtocol.AgentState.Failed) {
+          const finalized = this.checkpointService.finalizeRun(
+            resolvedCheckpointId,
+            agentEvent.workspaceId,
+            'failed',
+            statePayload.reason
+          );
+          if (finalized) {
+            this.broadcastCheckpointUpdate(finalized, agentEvent.agentId, agentEvent.workspaceId);
+          }
+          if (this.hooksService) {
+            void this.hooksService
+              .dispatchEvent({
+                event: 'on_task_error',
+                workspacePath: agentEvent.workspaceId,
+                detail: statePayload.reason || 'Task failed',
+              })
+              .catch(() => {});
+          }
+        } else if (statePayload.state === AgentProtocol.AgentState.Cancelled) {
+          const finalized = this.checkpointService.finalizeRun(
+            resolvedCheckpointId,
+            agentEvent.workspaceId,
+            'cancelled',
+            statePayload.reason
+          );
+          if (finalized) {
+            this.broadcastCheckpointUpdate(finalized, agentEvent.agentId, agentEvent.workspaceId);
+          }
+        }
+      }
+    } else if (agentEvent.type === AgentProtocol.AgentEventType.OrchestrationUpdated) {
+      const orchPayload = agentEvent.payload as AgentProtocol.OrchestrationUpdatedEvent;
+      const run = orchPayload?.run;
+      if (run) {
+        const mappedStatus =
+          run.phase === 'completed'
+            ? 'completed'
+            : run.phase === 'partially_completed' || run.phase === 'failed'
+              ? 'failed'
+              : run.phase === 'cancelled'
+                ? 'cancelled'
+                : null;
+        if (mappedStatus) {
+          const finalized = this.checkpointService.finalizeRun(
+            run.runId,
+            run.workspaceId,
+            mappedStatus,
+            run.aggregatedSummary || run.verification?.summary || run.error
+          );
+          if (finalized) {
+            this.broadcastCheckpointUpdate(finalized, run.agentId, run.workspaceId);
+          }
+        }
+        // Keep AgentTaskRecoveryStore synchronized with multi-agent parent runs
+        const completedCount = run.subtasks.filter((s) => s.status === 'completed').length;
+        const failedCount = run.subtasks.filter((s) => s.status === 'failed').length;
+        const pendingCount = run.subtasks.length - completedCount - failedCount;
+        const mappedState: AgentProtocol.AgentState =
+          run.phase === 'completed'
+            ? AgentProtocol.AgentState.Completed
+            : run.phase === 'failed' || run.phase === 'partially_completed'
+              ? AgentProtocol.AgentState.Failed
+              : run.phase === 'cancelled' || run.phase === 'paused'
+                ? AgentProtocol.AgentState.Cancelled
+                : AgentProtocol.AgentState.ExecutingTool;
+        const mappedStopReason: AgentProtocol.AgentStopReason | undefined =
+          run.phase === 'completed'
+            ? 'completed'
+            : run.phase === 'partially_completed'
+              ? 'partial_completed'
+              : run.phase === 'failed'
+                ? 'tool_failure'
+                : run.phase === 'cancelled' || run.phase === 'paused'
+                  ? 'cancelled'
+                  : undefined;
+        this.taskRecoveryStore.saveTask({
+          taskId: run.runId,
+          agentId: run.agentId,
+          workspaceId: run.workspaceId,
+          conversationId: run.conversationId || run.runId,
+          objective: run.objective,
+          state: mappedState,
+          stopReason: mappedStopReason,
+          resumable: run.resumable,
+          recoveryReason: run.interruptionReason || run.error || run.aggregatedSummary,
+          plan: {
+            steps: run.subtasks.map((s) => ({
+              id: s.id,
+              description: `[${s.role}] ${s.title}`,
+              status:
+                s.status === 'completed'
+                  ? 'completed'
+                  : s.status === 'failed'
+                    ? 'failed'
+                    : s.status === 'running' || s.status === 'queued'
+                      ? 'in_progress'
+                      : s.status === 'skipped' || s.status === 'cancelled'
+                        ? 'skipped'
+                        : 'pending',
+            })),
+          },
+          completedToolCalls: run.subtasks.flatMap((s) => s.completedToolCalls || []).slice(-30),
+          conversationHistory: [],
+          checkpointId: run.checkpointId || run.runId,
+          iterationCount: completedCount,
+          maxIterations: Math.max(1, run.subtasks.length),
+          continuationCount: run.replanCount,
+          maxContinuations: 3,
+          providerType,
+          model: modelId,
+          orchestrationRunId: run.runId,
+          isOrchestrationParent: true,
+          childSummary: {
+            total: run.subtasks.length,
+            completed: completedCount,
+            failed: failedCount,
+            pending: pendingCount,
+          },
+          createdAt: run.createdAt,
+          updatedAt: run.updatedAt,
+        });
+      }
+    }
   }
 
   private async prepareExecutionContext(payload: StartRequestPayload): Promise<{

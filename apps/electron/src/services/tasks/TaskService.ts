@@ -11,6 +11,7 @@ import { TaskDefinition, TaskExecutionSnapshot, TaskEvent, Channels } from '@ag/
 import { ServiceId, ServiceIds } from '../ServiceIds';
 import { TaskRunner } from './TaskRunner';
 import { TaskExecutionPlan } from './TaskExecutionPlan';
+import type { ExecutionPolicyService } from '../security/ExecutionPolicyService';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -41,7 +42,8 @@ export class TaskService implements ITaskService, IIpcService {
 
   constructor(
     private readonly windowServiceFactory: () => IWindowService,
-    private readonly executionServiceFactory: () => IWorkspaceExecutionService
+    private readonly executionServiceFactory: () => IWorkspaceExecutionService,
+    private readonly executionPolicyService?: ExecutionPolicyService
   ) {}
 
   public async initialize(): Promise<void> {
@@ -68,6 +70,38 @@ export class TaskService implements ITaskService, IIpcService {
     return this.definitionRegistry.getTasks(workspaceId, forceRefresh);
   }
 
+  private resolveTaskTarget(
+    workspaceId: string,
+    cwd: string
+  ): {
+    target: TaskExecutionPlan['target'];
+    isDockerIsolated: boolean;
+    targetKind: 'local' | 'docker';
+  } {
+    const policy = this.executionPolicyService?.getWorkspacePolicy(workspaceId);
+    if (policy?.isolationMode === 'docker_isolated') {
+      const hostRoot = fs.existsSync(workspaceId)
+        ? fs.realpathSync(path.resolve(workspaceId))
+        : path.resolve(workspaceId);
+      return {
+        target: {
+          kind: 'docker',
+          mode: 'isolated_sandbox',
+          hostWorkspacePath: hostRoot,
+          workingDirectory: cwd || hostRoot,
+          networkMode: 'none',
+        },
+        isDockerIsolated: true,
+        targetKind: 'docker',
+      };
+    }
+    return {
+      target: { kind: 'local' },
+      isDockerIsolated: false,
+      targetKind: 'local',
+    };
+  }
+
   public async executeTask(workspaceId: string, taskId: string): Promise<string> {
     const task = await this.definitionRegistry.getTask(workspaceId, taskId);
     if (!task) {
@@ -75,12 +109,13 @@ export class TaskService implements ITaskService, IIpcService {
     }
 
     const executionId = randomUUID();
+    const effectiveCwd = task.cwd || workspaceId;
+    const { target } = this.resolveTaskTarget(workspaceId, effectiveCwd);
 
     // Create execution plan
-    // In a full implementation, we'd resolve env vars and check dependencies via TaskDependencyResolver
     const plan: TaskExecutionPlan = {
       definition: task,
-      target: { kind: 'local' }, // Default to local, could be resolved
+      target,
       traceContext: {
         taskId: task.id,
         executionId,
@@ -91,7 +126,7 @@ export class TaskService implements ITaskService, IIpcService {
       },
       executable: task.command || 'sh',
       args: task.args || [],
-      cwd: task.cwd || '/',
+      cwd: effectiveCwd,
       environment: task.env || {},
     };
 
@@ -220,8 +255,11 @@ export class TaskService implements ITaskService, IIpcService {
   }): Promise<{ executionId: string }> {
     const executionId = randomUUID();
     const cwd = path.resolve(payload.workspacePath);
+    const { target, isDockerIsolated, targetKind } = this.resolveTaskTarget(cwd, cwd);
     const resolvedCommand =
-      process.platform === 'win32' && /^(npm|pnpm|yarn|npx)$/i.test(payload.command.trim())
+      !isDockerIsolated &&
+      process.platform === 'win32' &&
+      /^(npm|pnpm|yarn|npx)$/i.test(payload.command.trim())
         ? `${payload.command.trim()}.cmd`
         : payload.command;
 
@@ -237,7 +275,7 @@ export class TaskService implements ITaskService, IIpcService {
 
     const plan: TaskExecutionPlan = {
       definition,
-      target: { kind: 'local' },
+      target,
       traceContext: {
         taskId: definition.id,
         executionId,
@@ -278,7 +316,7 @@ export class TaskService implements ITaskService, IIpcService {
           exitCode: 1,
           startTime: Date.now(),
           endTime: Date.now(),
-          targetKind: 'local',
+          targetKind,
           workspaceId: cwd,
           problemsFound: [],
         },

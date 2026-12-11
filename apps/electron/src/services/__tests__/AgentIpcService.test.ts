@@ -8,6 +8,7 @@ const runtimeMock = {
   startAgent: vi.fn().mockReturnValue('agent-abc'),
   cancelAgent: vi.fn(),
   approveTool: vi.fn(),
+  getPendingApproval: vi.fn().mockReturnValue(null),
   getSnapshot: vi.fn().mockReturnValue(null),
   getSpecialistRegistry: vi.fn(() => specialistRegistryInstance),
   enableSpecialist: vi.fn((name: string) => specialistRegistryInstance.enableSpecialist(name)),
@@ -504,6 +505,499 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
       else delete process.env.AGENT_HOST_SECRET;
       if (prevPublicKey !== undefined) process.env.INTERNAL_PUBLIC_KEY = prevPublicKey;
       else delete process.env.INTERNAL_PUBLIC_KEY;
+    }
+  });
+
+  it('lists, accepts, reverts, and validates run checkpoint IPC handlers cleanly', async () => {
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ipc-cp-'));
+    const wsDir = path.join(tmpRoot, 'ws');
+    const cpDir = path.join(tmpRoot, 'cp');
+    fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'src', 'index.ts'), 'export const n = 1;\n', 'utf8');
+
+    try {
+      const wsService: any = {
+        workspaceInfo: vi.fn().mockResolvedValue({ path: wsDir, isFile: false }),
+        registerHandlers: vi.fn().mockReturnValue([
+          {
+            channel: Channels.Workspace.ReadFile,
+            handler: async ({ path: rel }: { path: string }) =>
+              fs.readFileSync(path.join(wsDir, rel), 'utf8'),
+          },
+          {
+            channel: Channels.Workspace.WriteFile,
+            handler: async ({ path: rel, content }: { path: string; content: string }) => {
+              fs.writeFileSync(path.join(wsDir, rel), content, 'utf8');
+            },
+          },
+        ]),
+      };
+
+      const { AgentIpcService } = await import('../AgentIpcService');
+      const service = new AgentIpcService(
+        MOCK_WINDOW,
+        wsService,
+        MOCK_EXECUTION,
+        MOCK_INTELLIGENCE,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        cpDir
+      );
+      const handlers = service.registerHandlers();
+      const startHandler = handlers.find((h) => h.channel === Channels.Agent.StartRequest)!;
+      const listCpHandler = handlers.find((h) => h.channel === Channels.Agent.ListRunCheckpointsRequest)!;
+      const acceptCpHandler = handlers.find((h) => h.channel === Channels.Agent.AcceptCheckpointRequest)!;
+      const revertCpHandler = handlers.find((h) => h.channel === Channels.Agent.RevertCheckpointRequest)!;
+
+      // Seed checkpoint via start + bridge writeFile
+      await startHandler.handler(
+        {
+          workspaceId: wsDir,
+          conversationId: 'c-cp-1',
+          agentId: 'agent-cp-1',
+          prompt: 'edit index.ts',
+          providerType: 'anthropic',
+          providerConfig: {},
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'req-cp-start' } as any
+      );
+      await (service as any).capabilityBridge.writeFile(
+        { agentId: 'agent-cp-1', workspaceId: wsDir, signal: new AbortController().signal },
+        'src/index.ts',
+        'export const n = 2;\n'
+      );
+
+      const listRes = await listCpHandler.handler({ workspaceId: wsDir }, { requestId: 'req-cp-list' } as any);
+      expect(listRes.payload).toHaveLength(1);
+      expect(listRes.payload[0].changes[0].path).toBe('src/index.ts');
+      expect(listRes.payload[0].changes[0].addedLines).toBe(1);
+
+      const acceptRes = await acceptCpHandler.handler(
+        { checkpointId: 'agent-cp-1', workspaceId: wsDir, filePath: 'src/index.ts' },
+        { requestId: 'req-cp-accept' } as any
+      );
+      expect(acceptRes.payload.status).toBe('accepted');
+      expect(acceptRes.payload.changes[0].accepted).toBe(true);
+
+      // Accepted checkpoint refuses automatic rollback cleanly
+      await expect(
+        revertCpHandler.handler(
+          { checkpointId: 'agent-cp-1', workspaceId: wsDir },
+          { requestId: 'req-cp-rev-accepted' } as any
+        )
+      ).rejects.toThrow(/already been accepted/i);
+
+      // Missing required params must reject
+      await expect(
+        revertCpHandler.handler({ checkpointId: '', workspaceId: '' }, { requestId: 'req-bad' } as any)
+      ).rejects.toThrow(/required/i);
+
+      // Start an unaccepted checkpoint and verify RevertCheckpointRequest restores original contents
+      await startHandler.handler(
+        {
+          workspaceId: wsDir,
+          conversationId: 'c-cp-2',
+          agentId: 'agent-cp-2',
+          prompt: 'edit index.ts for revert',
+          providerType: 'anthropic',
+          providerConfig: {},
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'req-cp-start-2' } as any
+      );
+      await (service as any).capabilityBridge.writeFile(
+        { agentId: 'agent-cp-2', workspaceId: wsDir, signal: new AbortController().signal },
+        'src/index.ts',
+        'export const n = 999;\n'
+      );
+      const revertRes = await revertCpHandler.handler(
+        { checkpointId: 'agent-cp-2', workspaceId: wsDir },
+        { requestId: 'req-cp-rev' } as any
+      );
+      expect(revertRes.payload.status).toBe('reverted');
+      expect(fs.readFileSync(path.join(wsDir, 'src', 'index.ts'), 'utf8')).toBe('export const n = 2;\n');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces workspace trust, tool permissions, forged approval rejection, and read-only audit IPC', async () => {
+    vi.resetModules();
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ipc-policy-test-'));
+    const wsDir = path.join(tmpRoot, 'ws');
+    const cpDir = path.join(tmpRoot, 'checkpoints');
+    const policyDir = path.join(tmpRoot, 'policy');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'demo.txt'), 'hello', 'utf8');
+
+    try {
+      const { AgentIpcService } = await import('../AgentIpcService');
+      const { ExecutionPolicyService } = await import('../security/ExecutionPolicyService');
+      const policySvc = new ExecutionPolicyService(policyDir);
+      const service = new AgentIpcService(
+        MOCK_WINDOW,
+        MOCK_WORKSPACE,
+        MOCK_EXECUTION,
+        MOCK_INTELLIGENCE,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        cpDir,
+        policySvc
+      );
+
+      const handlers = service.registerHandlers();
+      const getPol = handlers.find((h) => h.channel === Channels.Agent.GetWorkspacePolicyRequest)!;
+      const setTrust = handlers.find((h) => h.channel === Channels.Agent.SetWorkspaceTrustRequest)!;
+      const setPerm = handlers.find((h) => h.channel === Channels.Agent.SetToolPermissionRequest)!;
+      const revoke = handlers.find((h) => h.channel === Channels.Agent.RevokeWorkspacePermissionsRequest)!;
+      const listAudit = handlers.find((h) => h.channel === Channels.Agent.ListExecutionAuditRequest)!;
+      const approveTool = handlers.find((h) => h.channel === Channels.Agent.ApproveToolRequest)!;
+
+      // Verify no renderer edit/delete audit channel exists
+      expect(handlers.some((h) => /delete.*audit|edit.*audit|clear.*audit/i.test(h.channel))).toBe(false);
+
+      // Default trust is untrusted
+      const initial = await getPol.handler({ workspaceId: wsDir }, { requestId: 'p-1' } as any);
+      expect(initial.payload.trustState).toBe('untrusted');
+
+      // Cannot grant allow_workspace while untrusted
+      await expect(
+        setPerm.handler(
+          { workspaceId: wsDir, category: 'file_write', rule: 'allow_workspace' },
+          { requestId: 'p-2' } as any
+        )
+      ).rejects.toThrow(/Trust the workspace first/i);
+
+      // Trust workspace and grant file_write
+      const trusted = await setTrust.handler(
+        { workspaceId: wsDir, trustState: 'trusted' },
+        { requestId: 'p-3' } as any
+      );
+      expect(trusted.payload.trustState).toBe('trusted');
+
+      const granted = await setPerm.handler(
+        { workspaceId: wsDir, category: 'file_write', rule: 'allow_workspace' },
+        { requestId: 'p-4' } as any
+      );
+      expect(granted.payload.permissions.file_write).toBe('allow_workspace');
+
+      // Forged ApproveToolRequest with no matching pending approval must reject
+      await expect(
+        approveTool.handler(
+          {
+            agentId: 'nonexistent-agent',
+            approvalId: 'forged-approval',
+            toolCallId: 'forged-call',
+            approved: true,
+            scope: 'workspace',
+          },
+          { requestId: 'p-5' } as any
+        )
+      ).rejects.toThrow(/No matching active pending approval/i);
+
+      // Restricted workspace blocks writeFile at AgentCapabilityBridgeImpl layer
+      await setTrust.handler(
+        { workspaceId: wsDir, trustState: 'restricted' },
+        { requestId: 'p-6' } as any
+      );
+      await expect(
+        (service as any).capabilityBridge.writeFile(
+          { agentId: 'a-1', workspaceId: wsDir, signal: new AbortController().signal },
+          'demo.txt',
+          'blocked'
+        )
+      ).rejects.toThrow(/POLICY_DENIED/i);
+
+      // Record an audit event and read it via ListExecutionAuditRequest
+      policySvc.recordAuditEvent({
+        workspaceId: wsDir,
+        agentId: 'a-1',
+        toolName: 'write_file',
+        category: 'file_write',
+        riskLevel: 'medium',
+        resourceSummary: 'write_file(demo.txt)',
+        workspaceTrust: 'restricted',
+        decision: 'deny',
+        approvalSource: 'trust_restriction',
+        outcome: 'blocked_policy',
+      });
+      const auditRes = await listAudit.handler(
+        { workspaceId: wsDir, decision: 'deny' },
+        { requestId: 'p-7' } as any
+      );
+      expect(auditRes.payload).toHaveLength(1);
+      expect(auditRes.payload[0].outcome).toBe('blocked_policy');
+
+      // Revoke trust & grants
+      const revoked = await revoke.handler(
+        { workspaceId: wsDir, revokeTrust: true },
+        { requestId: 'p-8' } as any
+      );
+      expect(revoked.payload.trustState).toBe('untrusted');
+      expect(revoked.payload.permissions).toEqual({});
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('revalidates workspace, expires stale session grants, and resumes/dismisses recoverable tasks safely', async () => {
+    vi.resetModules();
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ipc-recovery-test-'));
+    const wsDir = path.join(tmpRoot, 'ws');
+    const cpDir = path.join(tmpRoot, 'checkpoints');
+    const policyDir = path.join(tmpRoot, 'policy');
+    const recDir = path.join(tmpRoot, 'recovery');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    try {
+      const { AgentIpcService } = await import('../AgentIpcService');
+      const { ExecutionPolicyService } = await import('../security/ExecutionPolicyService');
+      const policySvc = new ExecutionPolicyService(policyDir);
+      const service = new AgentIpcService(
+        MOCK_WINDOW,
+        MOCK_WORKSPACE,
+        MOCK_EXECUTION,
+        MOCK_INTELLIGENCE,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        cpDir,
+        policySvc,
+        recDir
+      );
+
+      // Trust workspace and grant a session-scoped permission on the old agent session to verify resume expires it
+      policySvc.setWorkspaceTrust(wsDir, 'trusted');
+      policySvc.setToolPermission(wsDir, 'file_write', 'allow_session', 'old-agent-1');
+      expect(policySvc.getWorkspacePolicy(wsDir, 'old-agent-1').sessionGrants?.file_write).toBe(
+        'allow_session'
+      );
+
+      // Seed a recoverable task in the store
+      const store = (service as any).taskRecoveryStore;
+      store.saveTask({
+        taskId: 'old-agent-1',
+        agentId: 'old-agent-1',
+        workspaceId: wsDir,
+        canonicalWorkspaceId: fs.realpathSync.native(wsDir),
+        conversationId: 'conv-rec-1',
+        objective: 'Build feature X and run tests',
+        state: 'Failed',
+        stopReason: 'iteration_limit',
+        resumable: true,
+        errorMessage: 'Iteration limit reached (10/10)',
+        plan: {
+          steps: [
+            { id: '1', description: 'Read files', status: 'completed' },
+            { id: '2', description: 'Write tests', status: 'pending' },
+          ],
+          currentStepIndex: 1,
+        },
+        completedToolCalls: [
+          {
+            toolCallId: 'tc-1',
+            toolName: 'read_file',
+            outcome: 'executed',
+            resourceSummary: 'read_file(src/app.ts)',
+            timestamp: Date.now(),
+          },
+        ],
+        iterationCount: 10,
+        maxIterations: 10,
+        continuationCount: 0,
+        maxContinuations: 3,
+        providerType: 'anthropic',
+        model: 'claude-3-5-sonnet',
+        createdAt: Date.now() - 5000,
+        updatedAt: Date.now(),
+      });
+
+      const handlers = service.registerHandlers();
+      const listRec = handlers.find((h) => h.channel === Channels.Agent.ListRecoverableTasksRequest)!;
+      const resumeRec = handlers.find((h) => h.channel === Channels.Agent.ResumeTaskRequest)!;
+      const dismissRec = handlers.find((h) => h.channel === Channels.Agent.DismissRecoverableTaskRequest)!;
+
+      // List returns the seeded recoverable task
+      const listed = await listRec.handler({ workspaceId: wsDir }, { requestId: 'rec-1' } as any);
+      expect(listed.payload).toHaveLength(1);
+      expect(listed.payload[0].taskId).toBe('old-agent-1');
+
+      // Resume expires stale session grants and launches a new session preserving objective & completed steps
+      runtimeMock.startAgent.mockClear();
+      const resumed = await resumeRec.handler(
+        {
+          taskId: 'old-agent-1',
+          workspaceId: wsDir,
+          accessToken: 'valid.user.jwt',
+        },
+        { requestId: 'rec-2' } as any
+      );
+      expect(resumed.payload.agentId).toBe('agent-abc');
+      expect(policySvc.getWorkspacePolicy(wsDir, 'old-agent-1').sessionGrants?.file_write).toBeUndefined();
+      expect(runtimeMock.startAgent).toHaveBeenCalledTimes(1);
+      const passedPrompt = runtimeMock.startAgent.mock.calls[0][2] as string;
+      expect(passedPrompt).toContain('Build feature X and run tests');
+      expect(passedPrompt).toContain('Read files');
+      expect(passedPrompt).toContain('Write tests');
+
+      // Non-resumable task is rejected
+      store.saveTask({
+        taskId: 'done-agent-1',
+        agentId: 'done-agent-1',
+        workspaceId: wsDir,
+        canonicalWorkspaceId: fs.realpathSync.native(wsDir),
+        conversationId: 'conv-rec-2',
+        objective: 'Already done',
+        state: 'Completed',
+        stopReason: 'completed',
+        resumable: false,
+        completedToolCalls: [],
+        iterationCount: 2,
+        maxIterations: 25,
+        continuationCount: 0,
+        maxContinuations: 3,
+        providerType: 'anthropic',
+        createdAt: Date.now() - 1000,
+        updatedAt: Date.now(),
+      });
+      await expect(
+        resumeRec.handler(
+          { taskId: 'done-agent-1', workspaceId: wsDir, accessToken: 'valid.user.jwt' },
+          { requestId: 'rec-3' } as any
+        )
+      ).rejects.toThrow(/not safely resumable/i);
+
+      // Dismiss removes task from listing
+      await dismissRec.handler({ taskId: 'old-agent-1' }, { requestId: 'rec-4' } as any);
+      const afterDismiss = await listRec.handler({ workspaceId: wsDir }, { requestId: 'rec-5' } as any);
+      expect(afterDismiss.payload.some((t: any) => t.taskId === 'old-agent-1')).toBe(false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('derives parent/child audit correlation and enforces security revalidation on orchestration resume/retry', async () => {
+    vi.resetModules();
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ipc-p5-test-'));
+    const wsDir = path.join(tmpRoot, 'ws');
+    const cpDir = path.join(tmpRoot, 'checkpoints');
+    const policyDir = path.join(tmpRoot, 'policy');
+    const recDir = path.join(tmpRoot, 'recovery');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    try {
+      const { AgentIpcService } = await import('../AgentIpcService');
+      const { ExecutionPolicyService } = await import('../security/ExecutionPolicyService');
+      const { ExecutionCheckpointStore } = await import('@ag/worker-ai');
+      const policySvc = new ExecutionPolicyService(policyDir);
+      const service = new AgentIpcService(
+        MOCK_WINDOW,
+        MOCK_WORKSPACE,
+        MOCK_EXECUTION,
+        MOCK_INTELLIGENCE,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        cpDir,
+        policySvc,
+        recDir
+      );
+
+      // Audit record for delegated child agentId derives parentTaskId & childTaskId
+      const auditEntry = policySvc.recordAuditEvent({
+        workspaceId: wsDir,
+        agentId: 'parent-run-9::subtask-2::abc123',
+        runId: 'parent-run-9',
+        toolName: 'write_file',
+        category: 'file_write',
+        riskLevel: 'medium',
+        resourceSummary: 'write_file(app.ts)',
+        workspaceTrust: 'trusted',
+        decision: 'allow',
+        approvalSource: 'workspace_grant',
+        outcome: 'executed',
+      });
+      expect(auditEntry.parentTaskId).toBe('parent-run-9');
+      expect(auditEntry.childTaskId).toBe('subtask-2');
+
+      // Seed a completed orchestration run & a non-retryable failed subtask in the orchestrator store
+      const orchStore = new ExecutionCheckpointStore((service as any).getCheckpointDir());
+      orchStore.saveRun({
+        runId: 'orch-done-1',
+        agentId: 'p-done',
+        workspaceId: wsDir,
+        objective: 'Already done',
+        phase: 'completed',
+        subtasks: [
+          {
+            id: 's1',
+            title: 'Done',
+            description: 'Done',
+            role: 'researcher',
+            dependsOn: [],
+            status: 'completed',
+            attempt: 1,
+            maxAttempts: 2,
+          },
+        ],
+        messages: [],
+        limits: {
+          maxConcurrency: 2,
+          maxDepth: 3,
+          maxSubtasks: 8,
+          maxRetriesPerSubtask: 1,
+          maxTokenBudget: 100000,
+          subtaskTimeoutMs: 60000,
+        },
+        tokensUsed: 0,
+        replanCount: 0,
+        resumable: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const handlers = service.registerHandlers();
+      const resumeOrch = handlers.find((h) => h.channel === Channels.Agent.ResumeOrchestrationRequest)!;
+      const retrySub = handlers.find((h) => h.channel === Channels.Agent.RetryOrchestrationSubtaskRequest)!;
+
+      // Completed orchestration cannot be resumed or retried
+      await expect(
+        resumeOrch.handler(
+          { runId: 'orch-done-1', workspaceId: wsDir, accessToken: 'valid.user.jwt' } as any,
+          { requestId: 'p5-1' } as any
+        )
+      ).rejects.toThrow(/already completed/i);
+
+      await expect(
+        retrySub.handler(
+          { runId: 'orch-done-1', subtaskId: 's1', workspaceId: wsDir, accessToken: 'valid.user.jwt' } as any,
+          { requestId: 'p5-2' } as any
+        )
+      ).rejects.toThrow(/already completed/i);
+
+      // Clean up seeded file from userData checkpoint dir
+      orchStore.deleteRun('orch-done-1');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

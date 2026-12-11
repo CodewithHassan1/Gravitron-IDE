@@ -12,6 +12,7 @@ const external = [
   'node-pty',
   'chokidar',
   'ws',
+  'typescript',
 
   ...nodeBuiltins,
 

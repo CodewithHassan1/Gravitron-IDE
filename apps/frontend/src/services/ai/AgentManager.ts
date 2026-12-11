@@ -235,9 +235,15 @@ export class AgentManager {
     return await api.snapshot(agentId);
   }
 
-  approveTool(agentId: string, approvalId: string, toolCallId: string, approved: boolean): void {
+  approveTool(
+    agentId: string,
+    approvalId: string,
+    toolCallId: string,
+    approved: boolean,
+    scope?: AgentProtocol.ApprovalDecisionScope
+  ): void {
     const api = this.ensureAvailable('approveTool');
-    api.approveTool(agentId, approvalId, toolCallId, approved);
+    api.approveTool(agentId, approvalId, toolCallId, approved, scope);
   }
 
   cancelAgent(agentId: string): void {
@@ -420,6 +426,124 @@ export class AgentManager {
   ): Promise<{ cancelled: boolean }> {
     const api = this.ensureAvailable('cancelOrchestration');
     return await api.cancelOrchestration(runId, pauseForResume);
+  }
+
+  async retryOrchestrationSubtask(params: {
+    runId: string;
+    subtaskId: string;
+    workspaceId?: string;
+    providerType?: AgentProtocol.SupportedProviderType;
+    providerConfig?: any;
+  }): Promise<{ agentId: string; runId: string; subtaskId: string }> {
+    const api = this.ensureAvailable('retryOrchestrationSubtask');
+    const accessToken = await this.ensureValidAccessToken(false);
+    return await api.retryOrchestrationSubtask({ ...params, accessToken });
+  }
+
+  async listRunCheckpoints(workspaceId?: string): Promise<AgentProtocol.AgentRunCheckpoint[]> {
+    if (!this.isAvailable()) return [];
+    return (await (window as any).agApi?.agent?.listRunCheckpoints?.(workspaceId)) || [];
+  }
+
+  async getRunCheckpoint(checkpointId: string): Promise<AgentProtocol.AgentRunCheckpoint | null> {
+    if (!this.isAvailable()) return null;
+    return (await (window as any).agApi?.agent?.getRunCheckpoint?.(checkpointId)) || null;
+  }
+
+  async revertCheckpoint(payload: {
+    checkpointId: string;
+    workspaceId: string;
+    filePath?: string;
+  }): Promise<AgentProtocol.AgentRunCheckpoint> {
+    const api = this.ensureAvailable('revertCheckpoint');
+    return await api.revertCheckpoint(payload);
+  }
+
+  async acceptCheckpoint(payload: {
+    checkpointId: string;
+    workspaceId: string;
+    filePath?: string;
+  }): Promise<AgentProtocol.AgentRunCheckpoint> {
+    const api = this.ensureAvailable('acceptCheckpoint');
+    return await api.acceptCheckpoint(payload);
+  }
+
+  async getWorkspacePolicy(
+    workspaceId: string,
+    sessionId?: string
+  ): Promise<AgentProtocol.WorkspaceTrustPolicyRecord | null> {
+    if (!this.isAvailable()) return null;
+    return (await (window as any).agApi?.agent?.getWorkspacePolicy?.(workspaceId, sessionId)) || null;
+  }
+
+  async setWorkspaceTrust(
+    workspaceId: string,
+    trustState: AgentProtocol.WorkspaceTrustState
+  ): Promise<AgentProtocol.WorkspaceTrustPolicyRecord> {
+    const api = this.ensureAvailable('setWorkspaceTrust');
+    return await api.setWorkspaceTrust(workspaceId, trustState);
+  }
+
+  async setWorkspaceIsolationMode(
+    workspaceId: string,
+    isolationMode: AgentProtocol.WorkspaceIsolationMode
+  ): Promise<AgentProtocol.WorkspaceTrustPolicyRecord> {
+    const api = this.ensureAvailable('setWorkspaceIsolationMode');
+    return await api.setWorkspaceIsolationMode(workspaceId, isolationMode);
+  }
+
+  async setToolPermission(payload: {
+    workspaceId: string;
+    category: AgentProtocol.ToolPermissionCategory;
+    rule: AgentProtocol.ToolPermissionRule;
+    sessionId?: string;
+  }): Promise<AgentProtocol.WorkspaceTrustPolicyRecord> {
+    const api = this.ensureAvailable('setToolPermission');
+    return await api.setToolPermission(payload);
+  }
+
+  async revokeWorkspacePermissions(payload: {
+    workspaceId: string;
+    revokeTrust?: boolean;
+    sessionId?: string;
+  }): Promise<AgentProtocol.WorkspaceTrustPolicyRecord> {
+    const api = this.ensureAvailable('revokeWorkspacePermissions');
+    return await api.revokeWorkspacePermissions(payload);
+  }
+
+  async listExecutionAudit(
+    query?: AgentProtocol.ExecutionAuditQuery
+  ): Promise<AgentProtocol.ExecutionAuditEntry[]> {
+    if (!this.isAvailable()) return [];
+    return (await (window as any).agApi?.agent?.listExecutionAudit?.(query)) || [];
+  }
+
+  async listRecoverableTasks(
+    workspaceId?: string
+  ): Promise<AgentProtocol.AgentTaskRecoveryRecord[]> {
+    if (!this.isAvailable()) return [];
+    return (await (window as any).agApi?.agent?.listRecoverableTasks?.(workspaceId)) || [];
+  }
+
+  async resumeTask(payload: {
+    taskId: string;
+    orgId?: string;
+    maxIterations?: number;
+  }): Promise<{ agentId: string; taskId: string }> {
+    const api = this.ensureAvailable('resumeTask');
+    const accessToken =
+      (await this.ensureValidAccessToken(false).catch(() => undefined)) ||
+      registeredAuthBridge?.getTokens()?.accessToken ||
+      undefined;
+    return await api.resumeTask({
+      ...payload,
+      accessToken,
+    });
+  }
+
+  async dismissRecoverableTask(taskId: string): Promise<{ dismissed: boolean }> {
+    const api = this.ensureAvailable('dismissRecoverableTask');
+    return await api.dismissRecoverableTask(taskId);
   }
 
   dispose(): void {

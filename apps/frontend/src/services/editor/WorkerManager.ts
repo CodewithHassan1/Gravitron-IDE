@@ -2,21 +2,38 @@ export class WorkerManagerImpl {
   private initialized = false;
   private workerPromises: Map<string, Promise<any>> = new Map();
 
-  initialize(monaco: any) {
+  initialize(_monaco?: any) {
     if (this.initialized) return;
 
-    // Define MonacoEnvironment if it doesn't exist to override worker loading
+    // Configure MonacoEnvironment with webpack 5 bundled workers so TypeScript/JavaScript
+    // semantic validation works in both Next.js dev and packaged Electron (app://) with zero CDN.
     if (typeof window !== 'undefined') {
-      window.MonacoEnvironment = window.MonacoEnvironment || {};
-
-      const originalGetWorkerUrl = window.MonacoEnvironment.getWorkerUrl;
-      window.MonacoEnvironment.getWorkerUrl = (moduleId: string, label: string) => {
-        // Here we intercept worker creation to ensure they are reused and not needlessly fetched multiple times
-        // @monaco-editor/react handles default workers out of the box, but we can hook in for custom languages
-        if (originalGetWorkerUrl) {
-          return originalGetWorkerUrl(moduleId, label);
-        }
-        return './editor.worker.bundle.js'; // fallback if needed, but react-monaco handles standard ones
+      (window as any).MonacoEnvironment = {
+        getWorker(_moduleId: string, label: string): Worker {
+          if (label === 'json') {
+            return new Worker(
+              new URL('monaco-editor/esm/vs/language/json/json.worker.js', import.meta.url)
+            );
+          }
+          if (label === 'css' || label === 'scss' || label === 'less') {
+            return new Worker(
+              new URL('monaco-editor/esm/vs/language/css/css.worker.js', import.meta.url)
+            );
+          }
+          if (label === 'html' || label === 'handlebars' || label === 'razor') {
+            return new Worker(
+              new URL('monaco-editor/esm/vs/language/html/html.worker.js', import.meta.url)
+            );
+          }
+          if (label === 'typescript' || label === 'javascript') {
+            return new Worker(
+              new URL('monaco-editor/esm/vs/language/typescript/ts.worker.js', import.meta.url)
+            );
+          }
+          return new Worker(
+            new URL('monaco-editor/esm/vs/editor/editor.worker.js', import.meta.url)
+          );
+        },
       };
     }
 

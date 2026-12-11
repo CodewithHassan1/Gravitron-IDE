@@ -144,4 +144,315 @@ describe('useAgentStore', () => {
     const archivedRecord = afterArchive.conversations.find((c) => c.id === firstId);
     expect(archivedRecord?.archived).toBe(true);
   });
+
+  it('Test G - Tracks CheckpointUpdated events and upserts reverted status cleanly', () => {
+    const store = useAgentStore.getState();
+    store.setRunCheckpoints([]);
+    store.beginRun('ws-cp-1');
+
+    const cp: AgentProtocol.AgentRunCheckpoint = {
+      checkpointId: 'agent-cp-1',
+      workspaceId: 'ws-cp-1',
+      agentId: 'agent-cp-1',
+      objective: 'Update file',
+      createdAt: 1000,
+      updatedAt: 2000,
+      status: 'completed',
+      summary: 'Updated src/app.ts cleanly',
+      changes: [
+        {
+          path: 'src/app.ts',
+          status: 'modified',
+          beforeExists: true,
+          afterExists: true,
+          addedLines: 2,
+          removedLines: 1,
+          unifiedDiff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,2 @@\n-old\n+new\n+line2',
+          updatedAt: 2000,
+        },
+      ],
+      commandCount: 1,
+      commandsSucceeded: 1,
+      commandsFailed: 0,
+    };
+
+    store.processEvent({
+      eventId: 'ev-cp-1',
+      agentId: 'agent-cp-1',
+      workspaceId: 'ws-cp-1',
+      sequence: 1,
+      timestamp: 2000,
+      type: AgentProtocol.AgentEventType.CheckpointUpdated,
+      payload: {
+        type: AgentProtocol.AgentEventType.CheckpointUpdated,
+        agentId: 'agent-cp-1',
+        checkpoint: cp,
+      },
+    });
+
+    expect(useAgentStore.getState().activeCheckpoint?.checkpointId).toBe('agent-cp-1');
+    expect(useAgentStore.getState().runCheckpoints).toHaveLength(1);
+    expect(useAgentStore.getState().runCheckpoints[0].changes[0].addedLines).toBe(2);
+
+    store.upsertCheckpoint({
+      ...cp,
+      status: 'reverted',
+      updatedAt: 3000,
+      changes: [{ ...cp.changes[0], status: 'reverted', revertedAt: 3000 }],
+    });
+
+    expect(useAgentStore.getState().activeCheckpoint?.status).toBe('reverted');
+    expect(useAgentStore.getState().runCheckpoints[0].status).toBe('reverted');
+  });
+
+  it('Test H - Sideband CheckpointUpdated events never block subsequent sequential AgentSession stream/state events', () => {
+    const store = useAgentStore.getState();
+    store.beginRun('ws-seq-1');
+
+    store.processEvent({
+      eventId: 'ev-1',
+      agentId: 'agent-seq-1',
+      workspaceId: 'ws-seq-1',
+      sequence: 1,
+      timestamp: 1000,
+      type: AgentProtocol.AgentEventType.StateChanged,
+      payload: {
+        type: AgentProtocol.AgentEventType.StateChanged,
+        agentId: 'agent-seq-1',
+        state: AgentProtocol.AgentState.ExecutingTool,
+      },
+    });
+
+    // Sideband CheckpointUpdated uses wall-clock/independent sequence; must NOT raise lastSequence
+    store.processEvent({
+      eventId: 'ev-cp-sideband',
+      agentId: 'agent-seq-1',
+      workspaceId: 'ws-seq-1',
+      sequence: 1796720000000,
+      timestamp: 1796720000000,
+      type: AgentProtocol.AgentEventType.CheckpointUpdated,
+      payload: {
+        type: AgentProtocol.AgentEventType.CheckpointUpdated,
+        agentId: 'agent-seq-1',
+        checkpoint: {
+          checkpointId: 'agent-seq-1',
+          workspaceId: 'ws-seq-1',
+          agentId: 'agent-seq-1',
+          objective: 'Test ordering',
+          createdAt: 1000,
+          updatedAt: 2000,
+          status: 'active',
+          changes: [],
+          commandCount: 0,
+          commandsSucceeded: 0,
+          commandsFailed: 0,
+        },
+      },
+    });
+
+    expect(useAgentStore.getState().lastSequence).toBe(1);
+
+    // Subsequent AgentSession sequence=2 must NOT be dropped as stale
+    store.processEvent({
+      eventId: 'ev-2',
+      agentId: 'agent-seq-1',
+      workspaceId: 'ws-seq-1',
+      sequence: 2,
+      timestamp: 2001,
+      type: AgentProtocol.AgentEventType.StateChanged,
+      payload: {
+        type: AgentProtocol.AgentEventType.StateChanged,
+        agentId: 'agent-seq-1',
+        state: AgentProtocol.AgentState.Completed,
+      },
+    });
+
+    expect(useAgentStore.getState().lastSequence).toBe(2);
+    expect(useAgentStore.getState().state).toBe(AgentProtocol.AgentState.Completed);
+  });
+
+  it('Test I - ToolApprovalRequested preserves risk/trust/scope metadata and ignores policy_auto for AwaitingApproval', () => {
+    const store = useAgentStore.getState();
+    store.beginRun('ws-trust-1');
+
+    // policy_auto must NOT block UI in AwaitingApproval
+    store.processEvent({
+      eventId: 'ev-auto-1',
+      agentId: 'agent-trust-1',
+      workspaceId: 'ws-trust-1',
+      sequence: 1,
+      timestamp: 1000,
+      type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+      payload: {
+        type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+        agentId: 'agent-trust-1',
+        approvalId: 'ap-auto',
+        toolCallId: 'tc-auto',
+        toolName: 'write_file',
+        arguments: { path: 'a.ts' },
+        approvalMode: 'policy_auto',
+      },
+    });
+    expect(useAgentStore.getState().pendingApproval).toBeNull();
+
+    // manual approval populates full metadata
+    store.processEvent({
+      eventId: 'ev-manual-2',
+      agentId: 'agent-trust-1',
+      workspaceId: 'ws-trust-1',
+      sequence: 2,
+      timestamp: 2000,
+      type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+      payload: {
+        type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+        agentId: 'agent-trust-1',
+        approvalId: 'ap-2',
+        toolCallId: 'tc-2',
+        toolName: 'execute_command',
+        arguments: { command: 'rm -rf dist' },
+        approvalMode: 'manual',
+        riskCategory: 'file_delete',
+        riskLevel: 'critical',
+        workspaceTrust: 'trusted',
+        executionEnvironment: 'local_host_unsandboxed',
+        allowedScopes: ['once', 'deny_once', 'deny_workspace'],
+        reason: 'Destructive operation requires explicit confirmation.',
+      },
+    });
+
+    const st = useAgentStore.getState();
+    expect(st.state).toBe(AgentProtocol.AgentState.AwaitingApproval);
+    expect(st.pendingApproval?.riskCategory).toBe('file_delete');
+    expect(st.pendingApproval?.riskLevel).toBe('critical');
+    expect(st.pendingApproval?.executionEnvironment).toBe('local_host_unsandboxed');
+    expect(st.pendingApproval?.allowedScopes).toEqual(['once', 'deny_once', 'deny_workspace']);
+  });
+
+  it('Test J - Concurrent delegated specialist approvals queue cleanly without overwriting or dropping sibling requests', () => {
+    const store = useAgentStore.getState();
+    store.beginRun('ws-multi-1');
+
+    // Establish parent agentId
+    store.processEvent({
+      eventId: 'ev-p-1',
+      agentId: 'parent-orch-1',
+      workspaceId: 'ws-multi-1',
+      sequence: 1,
+      timestamp: 1000,
+      type: AgentProtocol.AgentEventType.StateChanged,
+      payload: {
+        type: AgentProtocol.AgentEventType.StateChanged,
+        agentId: 'parent-orch-1',
+        state: AgentProtocol.AgentState.ExecutingTool,
+      },
+    });
+
+    // Two parallel children emit ToolApprovalRequested simultaneously
+    store.processEvent({
+      eventId: 'ev-c-1',
+      agentId: 'parent-orch-1::task-1::aaa111',
+      workspaceId: 'ws-multi-1',
+      sequence: 1,
+      timestamp: 1100,
+      type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+      payload: {
+        type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+        agentId: 'parent-orch-1::task-1::aaa111',
+        approvalId: 'ap-child-1',
+        toolCallId: 'tc-c1',
+        toolName: 'execute_command',
+        arguments: { command: 'npm test' },
+        approvalMode: 'manual',
+      },
+    });
+    store.processEvent({
+      eventId: 'ev-c-2',
+      agentId: 'parent-orch-1::task-2::bbb222',
+      workspaceId: 'ws-multi-1',
+      sequence: 1,
+      timestamp: 1105,
+      type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+      payload: {
+        type: AgentProtocol.AgentEventType.ToolApprovalRequested,
+        agentId: 'parent-orch-1::task-2::bbb222',
+        approvalId: 'ap-child-2',
+        toolCallId: 'tc-c2',
+        toolName: 'write_file',
+        arguments: { path: 'src/b.ts' },
+        approvalMode: 'manual',
+      },
+    });
+
+    const queued = useAgentStore.getState();
+    expect(queued.pendingApprovals).toHaveLength(2);
+    expect(queued.pendingApproval?.approvalId).toBe('ap-child-1');
+    expect(queued.pendingApproval?.agentId).toBe('parent-orch-1::task-1::aaa111');
+    expect(queued.pendingApproval?.subtaskId).toBe('task-1');
+
+    // Resolving child 1 immediately surfaces child 2
+    store.resolvePendingApproval('ap-child-1');
+    const afterFirst = useAgentStore.getState();
+    expect(afterFirst.pendingApprovals).toHaveLength(1);
+    expect(afterFirst.pendingApproval?.approvalId).toBe('ap-child-2');
+    expect(afterFirst.pendingApproval?.agentId).toBe('parent-orch-1::task-2::bbb222');
+    expect(afterFirst.pendingApproval?.subtaskId).toBe('task-2');
+
+    // Child 2 leaving AwaitingApproval clears its entry cleanly
+    store.processEvent({
+      eventId: 'ev-c-2-done',
+      agentId: 'parent-orch-1::task-2::bbb222',
+      workspaceId: 'ws-multi-1',
+      sequence: 2,
+      timestamp: 1200,
+      type: AgentProtocol.AgentEventType.StateChanged,
+      payload: {
+        type: AgentProtocol.AgentEventType.StateChanged,
+        agentId: 'parent-orch-1::task-2::bbb222',
+        state: AgentProtocol.AgentState.ExecutingTool,
+      },
+    });
+    expect(useAgentStore.getState().pendingApprovals).toHaveLength(0);
+    expect(useAgentStore.getState().pendingApproval).toBeNull();
+  });
+
+  it('Test K - forkConversation clones messages independently, preserves parent lineage, supports worktree metadata and unarchive', () => {
+    const store = useAgentStore.getState();
+    store.createNewConversation('D:\\ws-orig');
+    store.renameConversation('Original Analysis');
+    store.addUserMessage('Explain the architecture');
+    const parentId = useAgentStore.getState().activeConversationId;
+
+    const forkedId = store.forkConversation(parentId, {
+      worktreePath: 'D:\\ws-orig-fork-1',
+      worktreeBranch: 'fork/exp-1',
+    });
+    expect(forkedId).toBeTruthy();
+    expect(forkedId).not.toBe(parentId);
+
+    const forkedState = useAgentStore.getState();
+    expect(forkedState.activeConversationId).toBe(forkedId);
+    expect(forkedState.forkedFromConversationId).toBe(parentId);
+    expect(forkedState.forkedFromTitle).toBe('Original Analysis');
+    expect(forkedState.worktreePath).toBe('D:\\ws-orig-fork-1');
+    expect(forkedState.worktreeBranch).toBe('fork/exp-1');
+    expect(forkedState.displayMessages).toHaveLength(1);
+    expect(forkedState.displayMessages[0].content).toBe('Explain the architecture');
+
+    // Adding a message in the fork must NOT mutate the parent conversation
+    forkedState.addUserMessage('Fork-only follow-up');
+    expect(useAgentStore.getState().displayMessages).toHaveLength(2);
+
+    // Navigating back to parent restores original unmodified history
+    useAgentStore.getState().selectConversation(parentId);
+    const parentRestored = useAgentStore.getState();
+    expect(parentRestored.activeConversationId).toBe(parentId);
+    expect(parentRestored.displayMessages).toHaveLength(1);
+    expect(parentRestored.forkedFromConversationId).toBeNull();
+
+    // Archive and unarchive roundtrip
+    useAgentStore.getState().archiveConversation(parentId);
+    expect(useAgentStore.getState().conversations.find((c) => c.id === parentId)?.archived).toBe(true);
+    useAgentStore.getState().unarchiveConversation(parentId);
+    expect(useAgentStore.getState().conversations.find((c) => c.id === parentId)?.archived).toBe(false);
+  });
 });

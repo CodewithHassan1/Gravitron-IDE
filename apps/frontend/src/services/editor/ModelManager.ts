@@ -18,7 +18,10 @@ export class ModelManagerImpl {
 
     let model = this.models.get(uriString);
     if (!model) {
-      const uri = this.monacoInstance.Uri.parse(uriString);
+      const normalized = uriString.replace(/\\/g, '/');
+      const uri = normalized.includes('://')
+        ? this.monacoInstance.Uri.parse(normalized)
+        : this.monacoInstance.Uri.file(normalized.startsWith('/') ? normalized : `/${normalized}`);
       // Check if it already exists in monaco memory
       model = this.monacoInstance.editor.getModel(uri);
 

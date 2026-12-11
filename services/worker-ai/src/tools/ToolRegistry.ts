@@ -54,4 +54,14 @@ export class ToolRegistry {
   public getDefinitions() {
     return Array.from(this.tools.values()).map((t) => t.definition);
   }
+
+  public createFiltered(predicate: (tool: ToolImplementation) => boolean): ToolRegistry {
+    const filtered = new ToolRegistry();
+    for (const tool of this.tools.values()) {
+      if (predicate(tool)) {
+        filtered.register(tool);
+      }
+    }
+    return filtered;
+  }
 }

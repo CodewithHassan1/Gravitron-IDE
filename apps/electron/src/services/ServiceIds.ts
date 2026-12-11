@@ -7,6 +7,8 @@ export const ServiceIds = {
   AI: Symbol.for('AI'),
   ExternalLink: Symbol.for('ExternalLink'),
   Extensions: Symbol.for('Extensions'),
+  Skills: Symbol.for('Skills'),
+  Hooks: Symbol.for('Hooks'),
   Debug: Symbol.for('Debug'),
   Search: Symbol.for('Search'),
   Indexing: Symbol.for('Indexing'),

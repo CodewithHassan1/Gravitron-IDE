@@ -1,16 +1,72 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDiagnosticsStore } from '../../stores/ide/diagnosticsStore';
 import { NavigationEngine } from '../../services/navigation/NavigationEngine';
-import { AlertCircle, AlertTriangle, Info, MessageSquare, Trash2 } from 'lucide-react';
+import { WorkspaceManager } from '../../services/workspace/WorkspaceManager';
+import { WorkspaceEvents } from '../../services/workspace/WorkspaceEvents';
+import { WorkspaceEventType } from '../../services/workspace/types';
+import { AlertCircle, AlertTriangle, Info, MessageSquare, RefreshCw, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 export function ProblemsPanel() {
   const diagnostics = useDiagnosticsStore((state) => state.diagnostics);
+  const workspaceTsMeta = useDiagnosticsStore((state) => state.workspaceTsMeta);
   const clearDiagnostics = useDiagnosticsStore((state) => state.clearDiagnostics);
+  const replaceSourceDiagnostics = useDiagnosticsStore((state) => state.replaceSourceDiagnostics);
+  const setWorkspaceTsMeta = useDiagnosticsStore((state) => state.setWorkspaceTsMeta);
   const [severityFilter, setSeverityFilter] = useState<'all' | 'error' | 'warning'>('all');
   const [textFilter, setTextFilter] = useState('');
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const runWorkspaceTsDiagnostics = useCallback(async () => {
+    const activeWs = WorkspaceManager.getActiveWorkspaceId?.();
+    const runApi =
+      typeof window !== 'undefined' ? (window as any).agApi?.workspace?.runTypeScriptDiagnostics : null;
+    if (!activeWs || !runApi) return;
+
+    setWorkspaceTsMeta({ loading: true });
+    try {
+      const res = await runApi(activeWs);
+      if (res?.superseded) return;
+      replaceSourceDiagnostics('workspace-ts', Array.isArray(res?.diagnostics) ? res.diagnostics : [], {
+        loading: false,
+        tsconfigPath: res?.tsconfigPath ?? null,
+        compilerVersion: res?.compilerVersion,
+        compilerSource: res?.compilerSource,
+        fileCount: res?.fileCount,
+        configError: res?.configError,
+        compilerError: res?.compilerError,
+        lastRunAt: Date.now(),
+      });
+    } catch (err: any) {
+      setWorkspaceTsMeta({
+        loading: false,
+        compilerError: err?.message || 'Workspace TypeScript diagnostics failed.',
+        lastRunAt: Date.now(),
+      });
+    }
+  }, [replaceSourceDiagnostics, setWorkspaceTsMeta]);
+
+  const scheduleWorkspaceTsScan = useCallback(() => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      void runWorkspaceTsDiagnostics();
+    }, 450);
+  }, [runWorkspaceTsDiagnostics]);
+
+  useEffect(() => {
+    void runWorkspaceTsDiagnostics();
+    const u1 = WorkspaceEvents.on(WorkspaceEventType.WorkspaceOpened, () => scheduleWorkspaceTsScan());
+    const u2 = WorkspaceEvents.on('FileSaved' as any, () => scheduleWorkspaceTsScan());
+    const u3 = WorkspaceEvents.on('fileEvent', () => scheduleWorkspaceTsScan());
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      u1();
+      u2();
+      u3();
+    };
+  }, [runWorkspaceTsDiagnostics, scheduleWorkspaceTsScan]);
 
   const filtered = useMemo(() => {
     const q = textFilter.trim().toLowerCase();
@@ -85,6 +141,24 @@ export function ProblemsPanel() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {workspaceTsMeta.compilerVersion && !workspaceTsMeta.configError && (
+            <span
+              data-testid="workspace-ts-status"
+              className="text-[10px] text-muted-foreground font-mono hidden sm:inline"
+            >
+              TS {workspaceTsMeta.compilerVersion}
+              {workspaceTsMeta.fileCount !== undefined ? ` · ${workspaceTsMeta.fileCount} files` : ''}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="refresh-ts-diagnostics-btn"
+            title="Run Workspace TypeScript Diagnostics"
+            onClick={() => void runWorkspaceTsDiagnostics()}
+            className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+          >
+            <RefreshCw className={cn('w-3.5 h-3.5', workspaceTsMeta.loading && 'animate-spin')} />
+          </button>
           <input
             type="text"
             placeholder="Filter problems..."
@@ -104,6 +178,15 @@ export function ProblemsPanel() {
           )}
         </div>
       </div>
+
+      {(workspaceTsMeta.compilerError || workspaceTsMeta.configError) && (
+        <div
+          data-testid="workspace-ts-config-notice"
+          className="px-2.5 py-1.5 mb-2 rounded bg-amber-950/30 border border-amber-800/50 text-amber-200 text-[11px] shrink-0"
+        >
+          {workspaceTsMeta.compilerError || workspaceTsMeta.configError}
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="text-muted-foreground p-2">

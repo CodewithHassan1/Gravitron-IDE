@@ -28,11 +28,42 @@ export namespace AgentProtocol {
     Failed = 'Failed',
   }
 
+  export type WorkspaceTrustState = 'untrusted' | 'trusted' | 'restricted';
+
+  export type ToolPermissionCategory =
+    | 'file_read'
+    | 'file_write'
+    | 'file_delete'
+    | 'terminal_execute'
+    | 'network_access'
+    | 'browser_action'
+    | 'mcp_delegation';
+
+  export type ToolPermissionRule = 'ask' | 'allow_session' | 'allow_workspace' | 'deny';
+
+  export type ApprovalDecisionScope =
+    | 'once'
+    | 'session'
+    | 'workspace'
+    | 'deny_once'
+    | 'deny_workspace';
+
+  export type ExecutionRiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+  export type ExecutionEnvironmentKind =
+    | 'local_host_unsandboxed'
+    | 'docker_isolated'
+    | 'workspace_fs'
+    | 'remote_specialist';
+
+  export type WorkspaceIsolationMode = 'local_host_unsandboxed' | 'docker_isolated';
+
   export interface ApproveToolRequest {
     agentId: string;
     approvalId: string;
     toolCallId: string;
     approved: boolean;
+    scope?: ApprovalDecisionScope;
   }
 
   export enum AgentEventType {
@@ -45,6 +76,7 @@ export namespace AgentProtocol {
     OrchestrationUpdated = 'OrchestrationUpdated',
     RoutingDecisionMade = 'RoutingDecisionMade',
     InterAgentMessageSent = 'InterAgentMessageSent',
+    CheckpointUpdated = 'CheckpointUpdated',
   }
 
   export type CommandExecutionOutcome =
@@ -99,6 +131,8 @@ export namespace AgentProtocol {
     extensions?: CommandTimeoutExtensionRecord[];
     canExtend?: boolean;
     policyViolation?: string;
+    executionBackend?: 'local' | 'docker';
+    isolationMode?: WorkspaceIsolationMode;
   }
 
   export interface ActiveCommandExecutionSnapshot {
@@ -137,11 +171,76 @@ export namespace AgentProtocol {
     steps: AgentPlanStep[];
   }
 
+  export type AgentStopReason =
+    | 'completed'
+    | 'partial_completed'
+    | 'iteration_limit'
+    | 'provider_failure'
+    | 'tool_failure'
+    | 'cancelled'
+    | 'timeout'
+    | 'fatal_error';
+
+  export interface CompletedToolRecord {
+    toolCallId: string;
+    toolName: string;
+    resourceSummary: string;
+    outcome: 'executed' | 'failed' | 'denied' | 'blocked_policy';
+    timestamp: number;
+  }
+
+  export interface AgentTaskRecoveryRecord {
+    taskId: string;
+    agentId: string;
+    workspaceId: string;
+    conversationId: string;
+    objective: string;
+    state: AgentState;
+    stopReason?: AgentStopReason;
+    resumable: boolean;
+    recoveryReason?: string;
+    plan?: AgentPlan;
+    completedToolCalls: CompletedToolRecord[];
+    conversationHistory: Array<{
+      role: 'user' | 'assistant' | 'system';
+      content: string;
+    }>;
+    checkpointId?: string;
+    iterationCount: number;
+    maxIterations: number;
+    continuationCount: number;
+    maxContinuations: number;
+    providerType?: SupportedProviderType;
+    model?: string;
+    orchestrationRunId?: string;
+    isOrchestrationParent?: boolean;
+    childSummary?: {
+      total: number;
+      completed: number;
+      failed: number;
+      pending: number;
+    };
+    createdAt: number;
+    updatedAt: number;
+  }
+
   export interface StateChangedEvent {
     type: AgentEventType.StateChanged;
     agentId: string;
     state: AgentState;
     reason?: string;
+    stopReason?: AgentStopReason;
+    resumable?: boolean;
+    iterationCount?: number;
+    maxIterations?: number;
+    continuationCount?: number;
+    maxContinuations?: number;
+    retrying?: {
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      category: string;
+    };
   }
 
   export interface StreamEventPayload {
@@ -158,6 +257,13 @@ export namespace AgentProtocol {
     toolName: string;
     arguments: unknown;
     approvalMode?: 'manual' | 'policy_auto';
+    riskCategory?: ToolPermissionCategory;
+    riskLevel?: ExecutionRiskLevel;
+    workspaceTrust?: WorkspaceTrustState;
+    executionEnvironment?: ExecutionEnvironmentKind;
+    reason?: string;
+    allowedScopes?: ApprovalDecisionScope[];
+    resourceSummary?: string;
   }
 
   export interface PlanUpdatedEvent {
@@ -204,10 +310,24 @@ export namespace AgentProtocol {
       toolCallId: string;
       toolName: string;
       arguments: unknown;
+      riskCategory?: ToolPermissionCategory;
+      riskLevel?: ExecutionRiskLevel;
+      workspaceTrust?: WorkspaceTrustState;
+      executionEnvironment?: ExecutionEnvironmentKind;
+      reason?: string;
+      allowedScopes?: ApprovalDecisionScope[];
+      resourceSummary?: string;
     };
     plan?: AgentPlan;
     activeCommandExecutions?: ActiveCommandExecutionSnapshot[];
     timeoutPolicy?: AgentTimeoutPolicy;
+    stopReason?: AgentStopReason;
+    resumable?: boolean;
+    iterationCount?: number;
+    maxIterations?: number;
+    continuationCount?: number;
+    maxContinuations?: number;
+    completedToolCalls?: CompletedToolRecord[];
     sequence: number;
   }
 
@@ -220,7 +340,8 @@ export namespace AgentProtocol {
     | CommandExecutionUpdatedEvent
     | OrchestrationUpdatedEvent
     | RoutingDecisionMadeEvent
-    | InterAgentMessageSentEvent;
+    | InterAgentMessageSentEvent
+    | CheckpointUpdatedEvent;
 
   export interface AgentEventEnvelope {
     eventId: string;
@@ -311,6 +432,22 @@ export namespace AgentProtocol {
     cancelCommand?(context: AgentCapabilityContext, commandId: string): Promise<boolean>;
 
     getTimeoutPolicy?(): AgentTimeoutPolicy;
+
+    evaluateToolPermission?(
+      context: AgentCapabilityContext,
+      request: {
+        toolName: string;
+        arguments: unknown;
+        autoApproveRequested?: boolean;
+        isLongRunningCommand?: boolean;
+      }
+    ): Promise<ToolPermissionEvaluation>;
+
+    recordToolAudit?(
+      entry: Omit<ExecutionAuditEntry, 'auditId' | 'timestamp' | 'canonicalWorkspaceId'> & {
+        canonicalWorkspaceId?: string;
+      }
+    ): Promise<void>;
 
     searchWorkspace(
       context: AgentCapabilityContext,
@@ -484,6 +621,7 @@ export namespace AgentProtocol {
     | 'reflecting'
     | 'repairing'
     | 'completed'
+    | 'partially_completed'
     | 'failed'
     | 'cancelled'
     | 'paused';
@@ -495,12 +633,15 @@ export namespace AgentProtocol {
     | 'awaiting_approval'
     | 'completed'
     | 'failed'
+    | 'interrupted'
     | 'reassigned'
     | 'skipped'
     | 'cancelled';
 
   export interface OrchestrationSubtask {
     id: string;
+    delegationId?: string;
+    parentTaskId?: string;
     title: string;
     description: string;
     role: SpecialistRole;
@@ -512,11 +653,18 @@ export namespace AgentProtocol {
     attempt: number;
     maxAttempts: number;
     assignedAgentId?: string;
+    checkpointId?: string;
+    plan?: AgentPlan;
+    completedToolCalls?: CompletedToolRecord[];
     startedAt?: number;
     completedAt?: number;
     resultSummary?: string;
     artifactsModified?: string[];
     verificationPassed?: boolean;
+    verified?: boolean;
+    retryableFailure?: boolean;
+    failureCategory?: string;
+    interruptionReason?: string;
     error?: string;
   }
 
@@ -574,6 +722,9 @@ export namespace AgentProtocol {
     tokensUsed: number;
     replanCount: number;
     resumable: boolean;
+    checkpointId?: string;
+    interruptionReason?: string;
+    aggregatedSummary?: string;
     createdAt: number;
     updatedAt: number;
     error?: string;
@@ -598,6 +749,54 @@ export namespace AgentProtocol {
     message: InterAgentMessage;
   }
 
+  export type FileCheckpointStatus = 'created' | 'modified' | 'reverted';
+
+  export interface FileCheckpointChange {
+    path: string;
+    status: FileCheckpointStatus;
+    beforeExists: boolean;
+    afterExists: boolean;
+    addedLines: number;
+    removedLines: number;
+    unifiedDiff: string;
+    updatedAt: number;
+    revertedAt?: number;
+    accepted?: boolean;
+    oversized?: boolean;
+  }
+
+  export type AgentRunCheckpointStatus =
+    | 'active'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'accepted'
+    | 'reverted'
+    | 'partial_reverted';
+
+  export interface AgentRunCheckpoint {
+    checkpointId: string;
+    workspaceId: string;
+    agentId: string;
+    runId?: string;
+    objective: string;
+    createdAt: number;
+    updatedAt: number;
+    status: AgentRunCheckpointStatus;
+    summary?: string;
+    plan?: AgentPlan;
+    changes: FileCheckpointChange[];
+    commandCount: number;
+    commandsSucceeded: number;
+    commandsFailed: number;
+  }
+
+  export interface CheckpointUpdatedEvent {
+    type: AgentEventType.CheckpointUpdated;
+    agentId: string;
+    checkpoint: AgentRunCheckpoint;
+  }
+
   export interface CrossTenantConsentGrant {
     consentId: string;
     grantorOrgId: string;
@@ -617,6 +816,75 @@ export namespace AgentProtocol {
     requestedScopes: string[];
     purpose: string;
     ttlSeconds?: number;
+  }
+
+  export interface WorkspaceTrustPolicyRecord {
+    canonicalWorkspaceId: string;
+    workspacePath: string;
+    trustState: WorkspaceTrustState;
+    isolationMode?: WorkspaceIsolationMode;
+    updatedAt: number;
+    permissions: Partial<Record<ToolPermissionCategory, ToolPermissionRule>>;
+    sessionGrants?: Partial<Record<ToolPermissionCategory, 'allow_session'>>;
+    pathValid: boolean;
+    warning?: string;
+  }
+
+  export interface ToolPermissionEvaluation {
+    decision: 'allow' | 'ask' | 'deny';
+    category: ToolPermissionCategory;
+    riskLevel: ExecutionRiskLevel;
+    workspaceTrust: WorkspaceTrustState;
+    canonicalWorkspaceId: string;
+    approvalSource:
+      | 'policy_auto'
+      | 'session_grant'
+      | 'workspace_grant'
+      | 'trust_restriction'
+      | 'explicit_deny'
+      | 'manual_required'
+      | 'fail_closed';
+    reason: string;
+    executionEnvironment: ExecutionEnvironmentKind;
+    allowedScopes: ApprovalDecisionScope[];
+    resourceSummary: string;
+    destructive: boolean;
+  }
+
+  export interface ExecutionAuditEntry {
+    auditId: string;
+    timestamp: number;
+    canonicalWorkspaceId: string;
+    workspaceId: string;
+    agentId?: string;
+    sessionId?: string;
+    runId?: string;
+    parentTaskId?: string;
+    childTaskId?: string;
+    delegationId?: string;
+    toolName: string;
+    category: ToolPermissionCategory;
+    riskLevel: ExecutionRiskLevel;
+    resourceSummary: string;
+    workspaceTrust: WorkspaceTrustState;
+    decision: 'allow' | 'ask' | 'deny';
+    approvalSource: string;
+    approvalScope?: ApprovalDecisionScope | ToolPermissionRule;
+    outcome: 'executed' | 'denied' | 'failed' | 'cancelled' | 'blocked_policy';
+    reason?: string;
+    error?: string;
+    executionEnvironment?: ExecutionEnvironmentKind;
+    executionBackend?: 'local' | 'docker';
+  }
+
+  export interface ExecutionAuditQuery {
+    workspaceId?: string;
+    agentId?: string;
+    sessionId?: string;
+    toolName?: string;
+    decision?: ExecutionAuditEntry['decision'];
+    outcome?: ExecutionAuditEntry['outcome'];
+    limit?: number;
   }
 
   export interface CrossTenantDelegationAuditEntry {

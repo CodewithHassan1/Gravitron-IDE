@@ -2,6 +2,7 @@ import { loader } from '@monaco-editor/react';
 import { useDiagnosticsStore, type Diagnostic, type DiagnosticSeverity } from '../../stores/ide/diagnosticsStore';
 import { WorkspaceEvents } from '../workspace/WorkspaceEvents';
 import { WorkspaceEventType } from '../workspace/types';
+import { WorkerManager } from './WorkerManager';
 
 export class MonacoService {
   private monaco: any = null;
@@ -14,6 +15,8 @@ export class MonacoService {
     if (this.loadPromise) return this.loadPromise;
 
     this.loadPromise = (async () => {
+      // Configure bundled Monaco web workers before Monaco initializes language services
+      WorkerManager.initialize();
       // Dynamic import avoids SSR 'window is not defined' while bundling monaco-editor locally (zero CDN dependency)
       const monaco = await import('monaco-editor');
       loader.config({ monaco });
@@ -68,7 +71,8 @@ export class MonacoService {
     this.monaco.editor.onDidChangeMarkers((uris: any[]) => {
       const store = useDiagnosticsStore.getState();
       for (const uri of uris) {
-        const uriStr = typeof uri?.path === 'string' ? uri.path : String(uri);
+        const rawPath = typeof uri?.path === 'string' ? uri.path : String(uri);
+        const normalizedUri = rawPath.replace(/^\/+/, '');
         const markers = this.monaco.editor.getModelMarkers({ resource: uri }) || [];
         const mapped: Diagnostic[] = markers.map((m: any, idx: number) => {
           let severity: DiagnosticSeverity = 'info';
@@ -76,19 +80,19 @@ export class MonacoService {
           else if (m.severity === 4) severity = 'warning';
           else if (m.severity === 1) severity = 'hint';
           return {
-            id: `${uriStr}:${m.startLineNumber}:${m.startColumn}:${idx}`,
-            uri: uriStr,
+            id: `monaco:${normalizedUri}:${m.startLineNumber}:${m.startColumn}:${idx}`,
+            uri: normalizedUri,
             severity,
             message: m.message,
             line: m.startLineNumber,
             column: m.startColumn,
             endLine: m.endLineNumber,
             endColumn: m.endColumn,
-            source: m.source || 'typescript',
+            source: 'monaco-ts',
             code: typeof m.code === 'object' ? m.code?.value : m.code,
           };
         });
-        store.publishDiagnostics(uriStr, mapped);
+        store.publishDiagnostics(normalizedUri, mapped, 'monaco-ts');
       }
     });
 

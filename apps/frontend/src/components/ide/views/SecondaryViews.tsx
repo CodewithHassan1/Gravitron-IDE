@@ -17,6 +17,9 @@ import {
   Cpu,
 } from 'lucide-react';
 import { AIChatPanel } from '../ai/AIChatPanel';
+import { CheckpointDiffReviewCard } from '../ai/CheckpointDiffReviewCard';
+import { ExecutionTrustAuditView } from '../ai/ExecutionTrustAuditView';
+import { WorkspaceManager } from '../../../services/workspace/WorkspaceManager';
 import { useAgentStore } from '../../../stores/useAgentStore';
 import { useWorkspaceStore } from '../../../stores/workspace';
 import { useLayoutStore } from '../../../stores/ide/layoutStore';
@@ -28,9 +31,163 @@ export function AIChatView() {
 }
 
 export function AgentTasksView() {
-  const { agentId, state, displayMessages } = useAgentStore();
+  const {
+    agentId,
+    workspaceId: agentWorkspaceId,
+    state,
+    displayMessages,
+    activeCheckpoint,
+    runCheckpoints,
+    workspacePolicy,
+    orchestrationRun,
+    setRunCheckpoints,
+  } = useAgentStore();
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
+  const resolvedWorkspaceId =
+    (activeWorkspaceId && activeWorkspaceId !== 'default' ? activeWorkspaceId : null) ||
+    WorkspaceManager.getActiveWorkspaceId?.() ||
+    workspacePolicy?.workspacePath ||
+    (agentWorkspaceId && agentWorkspaceId !== 'default' ? agentWorkspaceId : null);
   const setActiveSecondaryActivity = useLayoutStore((s) => s.setActiveSecondaryActivity);
+  const agentManager = useMemo(() => new AgentManager(), []);
+  const [recoverableTasks, setRecoverableTasks] = useState<AgentProtocol.AgentTaskRecoveryRecord[]>([]);
+  const [orchestrationRuns, setOrchestrationRuns] = useState<AgentProtocol.OrchestrationRunState[]>([]);
+  const [resumingTaskId, setResumingTaskId] = useState<string | null>(null);
+  const [retryingSubtaskKey, setRetryingSubtaskKey] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+
+  const refreshTaskLists = () => {
+    if (!agentManager.isAvailable()) return;
+    void agentManager
+      .listRunCheckpoints(resolvedWorkspaceId || undefined)
+      .then((cps) => setRunCheckpoints(cps || []))
+      .catch(() => {});
+    void agentManager
+      .listRecoverableTasks(resolvedWorkspaceId || undefined)
+      .then((tasks) => setRecoverableTasks(tasks || []))
+      .catch(() => {});
+    void agentManager
+      .listOrchestrationRuns(resolvedWorkspaceId || undefined)
+      .then((runs) => setOrchestrationRuns(runs || []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshTaskLists();
+  }, [agentManager, resolvedWorkspaceId, activeCheckpoint?.updatedAt, orchestrationRun?.updatedAt, state, setRunCheckpoints]);
+
+  const handleResumeTask = async (task: AgentProtocol.AgentTaskRecoveryRecord) => {
+    if (!agentManager.isAvailable() || !task.resumable) return;
+    setResumingTaskId(task.taskId);
+    setResumeError(null);
+    try {
+      if (task.orchestrationRunId) {
+        const res = await agentManager.resumeOrchestration({
+          runId: task.orchestrationRunId,
+          workspaceId: task.workspaceId,
+        });
+        useAgentStore.setState({
+          agentId: res.agentId,
+          workspaceId: task.workspaceId,
+          state: AgentProtocol.AgentState.ExecutingTool,
+          statusReason: 'Resuming multi-agent orchestration...',
+          lastError: null,
+          lastSequence: 0,
+        });
+      } else {
+        const res = await agentManager.resumeTask({ taskId: task.taskId });
+        useAgentStore.setState({
+          agentId: res.agentId,
+          workspaceId: task.workspaceId,
+          state: AgentProtocol.AgentState.Planning,
+          statusReason: `Resuming task (${task.continuationCount + 1}/${task.maxContinuations})...`,
+          lastError: null,
+          stopReason: null,
+          resumable: false,
+          lastSequence: 0,
+        });
+      }
+      setActiveSecondaryActivity('ai-chat');
+    } catch (err: any) {
+      setResumeError(err?.message || 'Failed to resume task.');
+    } finally {
+      setResumingTaskId(null);
+    }
+  };
+
+  const handleResumeOrchestrationRun = async (run: AgentProtocol.OrchestrationRunState) => {
+    if (!agentManager.isAvailable() || !run.resumable) return;
+    setResumingTaskId(run.runId);
+    setResumeError(null);
+    try {
+      const res = await agentManager.resumeOrchestration({
+        runId: run.runId,
+        workspaceId: run.workspaceId,
+      });
+      useAgentStore.setState({
+        agentId: res.agentId,
+        workspaceId: run.workspaceId,
+        state: AgentProtocol.AgentState.ExecutingTool,
+        statusReason: 'Resuming multi-agent orchestration...',
+        lastError: null,
+        lastSequence: 0,
+      });
+      refreshTaskLists();
+    } catch (err: any) {
+      setResumeError(err?.message || 'Failed to resume orchestration run.');
+    } finally {
+      setResumingTaskId(null);
+    }
+  };
+
+  const handleRetrySubtask = async (
+    run: AgentProtocol.OrchestrationRunState,
+    subtask: AgentProtocol.OrchestrationSubtask
+  ) => {
+    if (!agentManager.isAvailable()) return;
+    const key = `${run.runId}:${subtask.id}`;
+    setRetryingSubtaskKey(key);
+    setResumeError(null);
+    try {
+      const res = await agentManager.retryOrchestrationSubtask({
+        runId: run.runId,
+        subtaskId: subtask.id,
+        workspaceId: run.workspaceId,
+      });
+      useAgentStore.setState({
+        agentId: res.agentId,
+        workspaceId: run.workspaceId,
+        state: AgentProtocol.AgentState.ExecutingTool,
+        statusReason: `Retrying specialist subtask ${subtask.id}...`,
+        lastError: null,
+        lastSequence: 0,
+      });
+      refreshTaskLists();
+    } catch (err: any) {
+      setResumeError(err?.message || `Failed to retry subtask ${subtask.id}.`);
+    } finally {
+      setRetryingSubtaskKey(null);
+    }
+  };
+
+  const handleCancelOrchestrationRun = async (runId: string, pauseForResume: boolean) => {
+    if (!agentManager.isAvailable()) return;
+    await agentManager.cancelOrchestration(runId, pauseForResume).catch(() => {});
+    refreshTaskLists();
+  };
+
+  const mergedOrchestrationRuns = useMemo(() => {
+    const byId = new Map<string, AgentProtocol.OrchestrationRunState>();
+    for (const r of orchestrationRuns) byId.set(r.runId, r);
+    if (orchestrationRun) byId.set(orchestrationRun.runId, orchestrationRun);
+    return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [orchestrationRuns, orchestrationRun]);
+
+  const handleDismissTask = async (taskId: string) => {
+    if (!agentManager.isAvailable()) return;
+    await agentManager.dismissRecoverableTask(taskId).catch(() => {});
+    setRecoverableTasks((prev) => prev.filter((t) => t.taskId !== taskId));
+  };
 
   const userMessages = displayMessages.filter((m) => m.role === 'user');
   const toolCallsCount = displayMessages.reduce(
@@ -105,6 +262,282 @@ export function AgentTasksView() {
           </div>
         )}
       </div>
+
+      <div className="space-y-2" data-testid="multi-agent-orchestration-section">
+        <h5 className="font-semibold text-foreground text-[11px]">
+          Multi-Agent Orchestration & Delegations
+        </h5>
+        {mergedOrchestrationRuns.length === 0 ? (
+          <p className="text-muted-foreground italic">
+            No multi-agent orchestration runs recorded for this workspace yet.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto">
+            {mergedOrchestrationRuns.slice(0, 4).map((run) => {
+              const isActive = !['completed', 'partially_completed', 'failed', 'cancelled', 'paused'].includes(
+                run.phase
+              );
+              const doneCount = run.subtasks.filter((s) => s.status === 'completed').length;
+              const failedCount = run.subtasks.filter((s) => s.status === 'failed').length;
+              const phaseLabel =
+                run.phase === 'completed'
+                  ? 'Completed'
+                  : run.phase === 'partially_completed'
+                    ? 'Partially Completed'
+                    : run.phase === 'paused'
+                      ? 'Paused / Interrupted'
+                      : run.phase === 'failed'
+                        ? 'Failed'
+                        : run.phase === 'cancelled'
+                          ? 'Cancelled'
+                          : run.phase;
+              return (
+                <div
+                  key={run.runId}
+                  data-testid="orchestration-run-card"
+                  className="p-2.5 rounded bg-muted/20 border border-border/60 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase ${
+                        run.phase === 'completed'
+                          ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/60'
+                          : run.phase === 'partially_completed' || run.phase === 'paused'
+                            ? 'bg-amber-950/60 text-amber-300 border border-amber-800/60'
+                            : run.phase === 'failed'
+                              ? 'bg-red-950/60 text-red-300 border border-red-800/60'
+                              : 'bg-primary/20 text-primary border border-primary/30'
+                      }`}
+                    >
+                      {phaseLabel}
+                    </span>
+                    <span className="text-[9px] text-muted-foreground">
+                      {doneCount}/{run.subtasks.length} done
+                      {failedCount > 0 ? ` · ${failedCount} failed` : ''}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-medium text-foreground line-clamp-2">
+                    {run.objective}
+                  </div>
+                  {(run.interruptionReason || run.error) && (
+                    <div className="text-[10px] text-amber-200/90 bg-amber-950/30 border border-amber-800/40 rounded px-2 py-1">
+                      {run.interruptionReason || run.error}
+                    </div>
+                  )}
+                  <div className="space-y-1">
+                    {run.subtasks.map((sub) => {
+                      const canRetry =
+                        !isActive &&
+                        run.phase !== 'completed' &&
+                        ((sub.status === 'failed' && sub.retryableFailure !== false) ||
+                          sub.status === 'interrupted' ||
+                          sub.status === 'cancelled');
+                      const retryKey = `${run.runId}:${sub.id}`;
+                      return (
+                        <div
+                          key={sub.id}
+                          data-testid="orchestration-subtask-item"
+                          className="p-1.5 rounded bg-background/60 border border-border/40 space-y-1"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="text-[10px] font-medium text-foreground">
+                              [{sub.role}] {sub.title}
+                            </span>
+                            <span
+                              className={`px-1 py-0.5 rounded text-[9px] uppercase ${
+                                sub.status === 'completed'
+                                  ? 'bg-emerald-950/60 text-emerald-300'
+                                  : sub.status === 'failed'
+                                    ? 'bg-red-950/60 text-red-300'
+                                    : sub.status === 'interrupted' || sub.status === 'cancelled'
+                                      ? 'bg-amber-950/60 text-amber-300'
+                                      : 'bg-zinc-800 text-zinc-300'
+                              }`}
+                            >
+                              {sub.status}
+                            </span>
+                          </div>
+                          {sub.resultSummary && (
+                            <div className="text-[10px] text-muted-foreground line-clamp-2">
+                              {sub.resultSummary}
+                            </div>
+                          )}
+                          {sub.error && (
+                            <div className="text-[10px] text-red-300 line-clamp-2">
+                              {sub.error}
+                              {sub.retryableFailure === false ? ' (non-retryable)' : ''}
+                            </div>
+                          )}
+                          {canRetry && (
+                            <button
+                              type="button"
+                              data-testid="retry-subtask-btn"
+                              disabled={retryingSubtaskKey !== null || resumingTaskId !== null}
+                              onClick={() => void handleRetrySubtask(run, sub)}
+                              className="px-2 py-0.5 rounded bg-amber-600/80 hover:bg-amber-600 text-white text-[10px] font-medium"
+                            >
+                              {retryingSubtaskKey === retryKey ? 'Retrying...' : 'Retry Child'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {isActive && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelOrchestrationRun(run.runId, true)}
+                          className="px-2 py-0.5 rounded bg-amber-700/80 hover:bg-amber-700 text-white text-[10px]"
+                        >
+                          Pause
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelOrchestrationRun(run.runId, false)}
+                          className="px-2 py-0.5 rounded bg-red-800/80 hover:bg-red-800 text-white text-[10px]"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    )}
+                    {!isActive && run.resumable && run.phase !== 'completed' && (
+                      <button
+                        type="button"
+                        data-testid="resume-orchestration-btn"
+                        disabled={resumingTaskId !== null}
+                        onClick={() => void handleResumeOrchestrationRun(run)}
+                        className="px-2 py-0.5 rounded bg-primary hover:bg-primary/90 text-primary-foreground text-[10px] font-medium"
+                      >
+                        {resumingTaskId === run.runId ? 'Resuming...' : 'Resume Orchestration'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-2" data-testid="recoverable-tasks-section">
+        <h5 className="font-semibold text-foreground text-[11px]">
+          Recoverable & Interrupted Tasks
+        </h5>
+        {resumeError && (
+          <div className="text-[10px] text-red-300 bg-red-950/40 border border-red-800/60 rounded px-2 py-1">
+            {resumeError}
+          </div>
+        )}
+        {recoverableTasks.length === 0 ? (
+          <p className="text-muted-foreground italic">
+            No persisted agent task records for this workspace yet.
+          </p>
+        ) : (
+          <div className="space-y-1.5 max-h-56 overflow-y-auto">
+            {recoverableTasks.slice(0, 6).map((task) => {
+              const totalSteps = task.plan?.steps?.length || 0;
+              const doneSteps = (task.plan?.steps || []).filter(
+                (s) => s.status === 'completed' || s.status === 'skipped'
+              ).length;
+              const statusLabel =
+                task.stopReason === 'completed'
+                  ? 'Completed'
+                  : task.stopReason === 'partial_completed'
+                    ? 'Partially Completed'
+                    : task.stopReason === 'iteration_limit'
+                      ? 'Iteration Limit'
+                      : task.stopReason === 'provider_failure'
+                        ? 'Provider Error'
+                        : task.stopReason === 'tool_failure'
+                          ? 'Tool Error'
+                          : task.state === AgentProtocol.AgentState.Cancelled
+                            ? 'Interrupted / Cancelled'
+                            : task.state;
+              return (
+                <div
+                  key={task.taskId}
+                  className="p-2 rounded bg-muted/20 border border-border/50 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase ${
+                        task.stopReason === 'completed'
+                          ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/60'
+                          : task.resumable
+                            ? 'bg-amber-950/60 text-amber-300 border border-amber-800/60'
+                            : 'bg-zinc-900 text-zinc-400 border border-zinc-700'
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                    <span className="text-[9px] text-muted-foreground">
+                      {totalSteps > 0 ? `${doneSteps}/${totalSteps} steps` : `${task.completedToolCalls.length} tools`}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-foreground line-clamp-2">{task.objective}</div>
+                  {task.recoveryReason && (
+                    <div className="text-[10px] text-muted-foreground line-clamp-2">
+                      {task.recoveryReason}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {task.resumable && (
+                      <button
+                        type="button"
+                        disabled={resumingTaskId !== null}
+                        onClick={() => void handleResumeTask(task)}
+                        className="px-2 py-0.5 rounded bg-primary hover:bg-primary/90 text-primary-foreground text-[10px] font-medium"
+                      >
+                        {resumingTaskId === task.taskId
+                          ? 'Resuming...'
+                          : task.stopReason === 'iteration_limit'
+                            ? 'Continue'
+                            : 'Resume'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissTask(task.taskId)}
+                      className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[10px]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <h5 className="font-semibold text-foreground text-[11px]">
+          Run Checkpoints & Change Walkthrough
+        </h5>
+        {runCheckpoints.length === 0 ? (
+          <p className="text-muted-foreground italic">
+            No workspace file checkpoints recorded yet. File modifications made by the AI agent are automatically snapshotted here for diff inspection and safe rollback.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto">
+            {runCheckpoints.slice(0, 6).map((cp) => (
+              <CheckpointDiffReviewCard
+                key={cp.checkpointId}
+                checkpoint={cp}
+                workspaceId={activeWorkspaceId || cp.workspaceId}
+                compact
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      <ExecutionTrustAuditView
+        workspaceId={resolvedWorkspaceId}
+        agentId={agentId || undefined}
+      />
 
       <button
         onClick={() => setActiveSecondaryActivity('ai-chat')}

@@ -3,6 +3,7 @@ import { Plus, Trash2, SplitSquareHorizontal, ChevronDown } from 'lucide-react';
 import { TerminalManager } from '../../../services/terminal';
 import { TerminalUIHelper } from './TerminalUIHelper';
 import { useTerminalStore } from '../../../stores/ide/terminalStore';
+import { useAgentStore } from '../../../stores/useAgentStore';
 import { TerminalProtocol } from '@ag/protocol';
 
 interface TerminalToolbarProps {
@@ -17,6 +18,8 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
     state.groups.find((g) => g.id === groupId)?.tabs.find((t) => t.id === activeTabId)
   );
   const removeTab = useTerminalStore((state) => state.removeTab);
+  const workspacePolicy = useAgentStore((state) => state.workspacePolicy);
+  const isDockerIsolatedWorkspace = workspacePolicy?.isolationMode === 'docker_isolated';
   const [profiles, setProfiles] = useState<TerminalProtocol.TerminalProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -40,6 +43,15 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
 
   return (
     <div className="flex items-center h-full border-b border-border shrink-0 bg-card pl-2 pr-4 space-x-3">
+      {isDockerIsolatedWorkspace && (
+        <span
+          data-testid="terminal-host-unsandboxed-badge"
+          title="Interactive human terminal runs on the local host shell (not inside the Docker container). Agents cannot access this terminal."
+          className="px-1.5 py-0.5 rounded border border-amber-700/60 bg-amber-950/50 text-amber-200 text-[10px] font-medium whitespace-nowrap"
+        >
+          Local Host (Unsandboxed)
+        </span>
+      )}
       <div className="flex items-center">
         <div className="flex items-center bg-muted/50 rounded mr-2 border border-border">
           <div

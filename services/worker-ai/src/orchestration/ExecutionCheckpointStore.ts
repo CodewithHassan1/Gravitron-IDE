@@ -2,6 +2,24 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AgentProtocol } from '@ag/protocol';
 
+const ACTIVE_ORCHESTRATION_PHASES = new Set<AgentProtocol.OrchestrationPhase>([
+  'planning',
+  'delegating',
+  'executing',
+  'integrating',
+  'verifying',
+  'reflecting',
+  'repairing',
+]);
+
+function normalizeWorkspacePath(workspaceId: string): string {
+  try {
+    return fs.realpathSync.native(workspaceId).toLowerCase();
+  } catch {
+    return path.resolve(workspaceId).toLowerCase();
+  }
+}
+
 /**
  * Persists structured multi-agent orchestration runs and checkpoints to disk
  * using atomic write-and-rename so interrupted long-horizon tasks can be
@@ -41,13 +59,18 @@ export class ExecutionCheckpointStore {
 
   public listRuns(workspaceId?: string): AgentProtocol.OrchestrationRunState[] {
     if (!fs.existsSync(this.baseDir)) return [];
+    const targetNorm = workspaceId ? normalizeWorkspacePath(workspaceId) : null;
     const files = fs.readdirSync(this.baseDir).filter((f) => f.endsWith('.json'));
     const runs: AgentProtocol.OrchestrationRunState[] = [];
     for (const file of files) {
       try {
         const raw = fs.readFileSync(path.join(this.baseDir, file), 'utf8');
         const parsed = JSON.parse(raw) as AgentProtocol.OrchestrationRunState;
-        if (!workspaceId || parsed.workspaceId === workspaceId) {
+        if (
+          !targetNorm ||
+          parsed.workspaceId === workspaceId ||
+          normalizeWorkspacePath(parsed.workspaceId) === targetNorm
+        ) {
           runs.push(parsed);
         }
       } catch {
@@ -55,6 +78,31 @@ export class ExecutionCheckpointStore {
       }
     }
     return runs.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * Marks any orchestration run left in an active phase after a crash or restart
+   * as paused/interrupted and safely resumable while preserving completed child results.
+   */
+  public markInterruptedOnStartup(): AgentProtocol.OrchestrationRunState[] {
+    const updated: AgentProtocol.OrchestrationRunState[] = [];
+    for (const run of this.listRuns()) {
+      if (!ACTIVE_ORCHESTRATION_PHASES.has(run.phase)) continue;
+      const now = Date.now();
+      for (const subtask of run.subtasks) {
+        if (subtask.status === 'running' || subtask.status === 'queued' || subtask.status === 'reassigned') {
+          subtask.status = 'interrupted';
+          subtask.interruptionReason = 'Interrupted by application restart.';
+        }
+      }
+      run.phase = 'paused';
+      run.resumable = true;
+      run.interruptionReason = 'Application restarted while orchestration was active.';
+      run.updatedAt = now;
+      this.saveRun(run);
+      updated.push(run);
+    }
+    return updated;
   }
 
   public deleteRun(runId: string): boolean {

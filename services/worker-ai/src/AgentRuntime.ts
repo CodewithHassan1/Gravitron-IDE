@@ -236,15 +236,22 @@ export class AgentRuntime {
     }
   }
 
+  public getPendingApproval(agentId: string) {
+    const session = this.sessions.get(agentId);
+    if (!session) return null;
+    return session.getPendingApprovalMetadata();
+  }
+
   public approveTool(
     agentId: string,
     approvalId: string,
     toolCallId: string,
-    approved: boolean
+    approved: boolean,
+    scope?: AgentProtocol.ApprovalDecisionScope
   ): void {
     const session = this.sessions.get(agentId);
     if (session) {
-      session.handleApproval(approvalId, toolCallId, approved);
+      session.handleApproval(approvalId, toolCallId, approved, scope);
     }
   }
 

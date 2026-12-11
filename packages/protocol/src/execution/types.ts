@@ -4,11 +4,20 @@ export type ExecutionTarget =
   | { kind: 'local'; cwd?: string }
   | {
       kind: 'docker';
-      containerId: string;
+      mode?: 'exec' | 'isolated_sandbox';
+      containerId?: string;
+      image?: string;
+      hostWorkspacePath?: string;
+      containerWorkdir?: string;
       execCommand?: string;
       workingDirectory?: string;
       environment?: Record<string, string>;
       user?: string;
+      networkMode?: 'none' | 'bridge';
+      memoryLimitMb?: number;
+      cpuLimit?: number;
+      pidsLimit?: number;
+      readOnlyRootFs?: boolean;
     }
   | { kind: 'ssh'; host: string; user?: string }
   | { kind: 'remote'; workspaceId: string }

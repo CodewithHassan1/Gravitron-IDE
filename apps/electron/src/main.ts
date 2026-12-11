@@ -77,6 +77,8 @@ import { DefaultWorkingDirectoryResolver } from './services/execution/resolvers/
 import { DefaultShellResolver } from './services/execution/resolvers/ShellResolver';
 import { RegistryCapabilityResolver } from './services/execution/resolvers/CapabilityResolver';
 import { ExecutionPolicyPipeline } from './services/execution/policies/IExecutionPolicyPipeline';
+import { ShellPolicy, WorkspaceTrustPolicy } from './services/execution/policies/Policies';
+import { ExecutionPolicyService } from './services/security/ExecutionPolicyService';
 import { ExecutionBackendRegistry } from './services/terminal/pty/types';
 import { LocalBackend } from './services/terminal/pty/LocalBackend';
 import { DockerBackend } from './services/terminal/pty/DockerBackend';
@@ -89,6 +91,8 @@ import { ConfigService } from './services/ConfigService';
 import { ModelManagerService } from './services/models/ModelManagerService';
 import { GitService } from './services/GitService';
 import { ExtensionService } from './services/ExtensionService';
+import { SkillsService } from './services/SkillsService';
+import { AgentHooksService } from './services/security/AgentHooksService';
 import { NodeDebugService } from './services/NodeDebugService';
 
 // Register custom protocol for loading Next.js static export files securely
@@ -138,7 +142,10 @@ const contextResolver = new ExecutionContextResolver(
   new RegistryCapabilityResolver(backendRegistry)
 );
 
+const executionPolicyService = new ExecutionPolicyService(app.getPath('userData'));
 const policyPipeline = new ExecutionPolicyPipeline();
+policyPipeline.addPolicy(new WorkspaceTrustPolicy(executionPolicyService));
+policyPipeline.addPolicy(new ShellPolicy());
 
 const executionService = new WorkspaceExecutionService(
   contextResolver,
@@ -159,7 +166,10 @@ host.getServiceContainer().register(new MenuService());
 host.getServiceContainer().register(configService);
 
 const workspaceService = new WorkspaceService(fileWatcherService, eventBroker);
-const nodeDebugService = new NodeDebugService(() => host.getServiceContainer().get(ServiceIds.Window));
+const nodeDebugService = new NodeDebugService(
+  () => host.getServiceContainer().get(ServiceIds.Window),
+  executionPolicyService
+);
 workspaceService.onWorkspaceClosed((workspaceId) => {
   executionService.cleanupWorkspace(workspaceId).catch((err) => {
     console.error(`[main] Failed to cleanup workspace terminals for ${workspaceId}:`, err);
@@ -175,8 +185,12 @@ const modelManagerService = new ModelManagerService(windowService);
 host.getServiceContainer().register(workspaceService);
 host.getServiceContainer().register(intelligenceManager);
 host.getServiceContainer().register(modelManagerService);
-host.getServiceContainer().register(new GitService());
+host.getServiceContainer().register(new GitService(executionPolicyService));
+const skillsService = new SkillsService({ executionPolicyService });
+const hooksService = new AgentHooksService({ executionPolicyService });
 host.getServiceContainer().register(new ExtensionService());
+host.getServiceContainer().register(skillsService);
+host.getServiceContainer().register(hooksService);
 host.getServiceContainer().register(nodeDebugService);
 
 host
@@ -190,7 +204,12 @@ host
       undefined,
       undefined,
       configService,
-      modelManagerService
+      modelManagerService,
+      undefined,
+      executionPolicyService,
+      undefined,
+      skillsService,
+      hooksService
     )
   );
 
@@ -204,7 +223,8 @@ host.getServiceContainer().register(
 host.getServiceContainer().register(
   new TaskService(
     () => host.getServiceContainer().get(ServiceIds.Window),
-    () => host.getServiceContainer().get(ServiceIds.WorkspaceExecution)
+    () => host.getServiceContainer().get(ServiceIds.WorkspaceExecution),
+    executionPolicyService
   )
 );
 

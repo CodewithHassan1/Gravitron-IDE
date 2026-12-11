@@ -5,6 +5,7 @@ import { promisify } from 'util';
 import { Channels } from '@ag/protocol';
 import type { IService, IIpcService, IpcHandlerRegistration } from './IService';
 import { ServiceId, ServiceIds } from './ServiceIds';
+import type { ExecutionPolicyService } from './security/ExecutionPolicyService';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,14 +57,40 @@ export interface GitStashEntry {
   message: string;
 }
 
+export interface GitWorktreeEntry {
+  path: string;
+  head: string;
+  branch?: string;
+  isMain: boolean;
+}
+
 export class GitService implements IService, IIpcService {
   public readonly id = ServiceIds.Git;
   public readonly dependencies: readonly ServiceId[] = [];
+
+  constructor(private readonly executionPolicyService?: ExecutionPolicyService) {}
 
   public async initialize(): Promise<void> {}
   public async start(): Promise<void> {}
   public async stop(): Promise<void> {}
   public dispose(): void {}
+
+  public buildEffectiveGitArgs(cwd: string, args: string[]): string[] {
+    if (!this.executionPolicyService) {
+      return args;
+    }
+    const policy = this.executionPolicyService.getWorkspacePolicy(cwd);
+    if (
+      this.executionPolicyService.isPolicyStoreCorrupt() ||
+      policy.trustState !== 'trusted' ||
+      this.executionPolicyService.isPathWithinRestrictedWorkspace(cwd)
+    ) {
+      // Disable repository-controlled hooks and fsmonitor host process execution
+      // in untrusted or restricted workspaces while preserving safe Git inspection.
+      return ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args];
+    }
+    return args;
+  }
 
   private async runGit(
     cwd: string,
@@ -73,8 +100,9 @@ export class GitService implements IService, IIpcService {
     if (!cwd || !fs.existsSync(cwd)) {
       throw new Error('Workspace path does not exist.');
     }
+    const effectiveArgs = this.buildEffectiveGitArgs(cwd, args);
     try {
-      const res = await execFileAsync('git', args, {
+      const res = await execFileAsync('git', effectiveArgs, {
         cwd,
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
@@ -460,6 +488,83 @@ export class GitService implements IService, IIpcService {
     return this.getStatus(status.repoRoot);
   }
 
+  public async listWorktrees(workspacePath: string): Promise<GitWorktreeEntry[]> {
+    const status = await this.getStatus(workspacePath);
+    if (!status.isRepository || !status.repoRoot) {
+      return [];
+    }
+    const { stdout } = await this.runGit(status.repoRoot, ['worktree', 'list', '--porcelain']);
+    const entries: GitWorktreeEntry[] = [];
+    const blocks = stdout.split(/\r?\n\r?\n/).map((b) => b.trim()).filter(Boolean);
+    for (let i = 0; i < blocks.length; i++) {
+      const lines = blocks[i].split(/\r?\n/);
+      let wtPath = '';
+      let head = '';
+      let branch: string | undefined;
+      for (const line of lines) {
+        if (line.startsWith('worktree ')) wtPath = line.slice('worktree '.length).trim();
+        else if (line.startsWith('HEAD ')) head = line.slice('HEAD '.length).trim();
+        else if (line.startsWith('branch ')) {
+          branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+        }
+      }
+      if (wtPath) {
+        entries.push({ path: wtPath, head, branch, isMain: i === 0 });
+      }
+    }
+    return entries;
+  }
+
+  public async addWorktree(
+    workspacePath: string,
+    options?: { branchName?: string; targetDir?: string }
+  ): Promise<{ path: string; branch: string; repoRoot: string }> {
+    const status = await this.getStatus(workspacePath);
+    if (!status.isRepository || !status.repoRoot) {
+      throw new Error('Workspace is not a valid Git repository.');
+    }
+
+    const repoRoot = path.resolve(status.repoRoot);
+    const slug = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const branch = (options?.branchName?.trim() || `fork/${slug}`).replace(/\s+/g, '-');
+    if (
+      !/^[a-zA-Z0-9._/-]+$/.test(branch) ||
+      branch.startsWith('-') ||
+      branch.includes('..') ||
+      branch.endsWith('/') ||
+      branch.endsWith('.lock')
+    ) {
+      throw new Error(`Invalid Git branch name for worktree: "${branch}".`);
+    }
+
+    const defaultParent = path.dirname(repoRoot);
+    const defaultName = `${path.basename(repoRoot)}-fork-${slug}`;
+    const targetDir = path.resolve(options?.targetDir?.trim() || path.join(defaultParent, defaultName));
+
+    if (fs.existsSync(targetDir)) {
+      throw new Error(`Target worktree directory already exists: ${targetDir}. Refusing to overwrite.`);
+    }
+
+    await this.runGit(repoRoot, ['worktree', 'add', '-b', branch, targetDir]);
+    return { path: targetDir, branch, repoRoot };
+  }
+
+  public async removeWorktree(
+    workspacePath: string,
+    worktreePath: string,
+    force = false
+  ): Promise<{ removed: boolean }> {
+    const status = await this.getStatus(workspacePath);
+    if (!status.isRepository || !status.repoRoot) {
+      throw new Error('Workspace is not a valid Git repository.');
+    }
+    const args = ['worktree', 'remove'];
+    if (force) args.push('--force');
+    args.push(path.resolve(worktreePath));
+    await this.runGit(status.repoRoot, args);
+    return { removed: true };
+  }
+
   public registerHandlers(): IpcHandlerRegistration[] {
     return [
       {
@@ -544,6 +649,20 @@ export class GitService implements IService, IIpcService {
         channel: Channels.Git.StashPopRequest,
         handler: async (p: { workspacePath: string; index?: number }) =>
           await this.stashPop(p.workspacePath, p.index ?? 0),
+      },
+      {
+        channel: Channels.Git.WorktreeListRequest,
+        handler: async (p: { workspacePath: string }) => await this.listWorktrees(p.workspacePath),
+      },
+      {
+        channel: Channels.Git.WorktreeAddRequest,
+        handler: async (p: { workspacePath: string; branchName?: string; targetDir?: string }) =>
+          await this.addWorktree(p.workspacePath, { branchName: p.branchName, targetDir: p.targetDir }),
+      },
+      {
+        channel: Channels.Git.WorktreeRemoveRequest,
+        handler: async (p: { workspacePath: string; worktreePath: string; force?: boolean }) =>
+          await this.removeWorktree(p.workspacePath, p.worktreePath, Boolean(p.force)),
       },
     ];
   }

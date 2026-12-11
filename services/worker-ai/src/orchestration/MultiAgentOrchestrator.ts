@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { AgentProtocol } from '@ag/protocol';
 import { DynamicSpecialistRouter, RoutingContext } from './DynamicSpecialistRouter';
 import { ExecutionCheckpointStore } from './ExecutionCheckpointStore';
@@ -9,6 +9,80 @@ export interface SubtaskExecutionResult {
   artifactsModified?: string[];
   tokensUsed?: number;
   error?: string;
+  plan?: AgentProtocol.AgentPlan;
+  completedToolCalls?: AgentProtocol.CompletedToolRecord[];
+  verified?: boolean;
+  retryable?: boolean;
+  failureCategory?: string;
+}
+
+const NON_RETRYABLE_ERROR_RE =
+  /POLICY_DENIED|explicit_deny|trust_restriction|untrusted|restricted workspace|PERMISSION_DENIED|UNAUTHENTICATED|unauthorized|invalid api key|token.*revoked|invalid_request|invalid_model|model.*not found/i;
+
+function computeStableDelegationId(
+  runId: string,
+  subtaskId: string,
+  role: AgentProtocol.SpecialistRole,
+  title: string
+): string {
+  return createHash('sha256')
+    .update(`${runId}:${subtaskId}:${role}:${title.trim().toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function classifyChildFailure(
+  errorText: string,
+  explicitRetryable?: boolean,
+  explicitCategory?: string
+): { retryable: boolean; category: string } {
+  if (explicitRetryable === false) {
+    return { retryable: false, category: explicitCategory || 'non_retryable' };
+  }
+  if (NON_RETRYABLE_ERROR_RE.test(errorText)) {
+    return {
+      retryable: false,
+      category: /POLICY_DENIED|explicit_deny|trust_restriction|restricted/i.test(errorText)
+        ? 'policy_denied'
+        : 'non_retryable',
+    };
+  }
+  return { retryable: explicitRetryable ?? true, category: explicitCategory || 'transient' };
+}
+
+function validateSpecialistResult(result: SubtaskExecutionResult): {
+  valid: boolean;
+  verified: boolean;
+  reason?: string;
+} {
+  if (!result || typeof result !== 'object') {
+    return { valid: false, verified: false, reason: 'Malformed specialist result: null or non-object.' };
+  }
+  if (result.success) {
+    if (result.error && result.error.trim().length > 0) {
+      return {
+        valid: false,
+        verified: false,
+        reason: `Contradictory specialist result: reported success with error "${result.error}".`,
+      };
+    }
+    const hasSummary = typeof result.summary === 'string' && result.summary.trim().length > 0;
+    const hasArtifacts = Array.isArray(result.artifactsModified) && result.artifactsModified.length > 0;
+    const hasTools = Array.isArray(result.completedToolCalls) && result.completedToolCalls.length > 0;
+    if (!hasSummary && !hasArtifacts && !hasTools) {
+      return {
+        valid: false,
+        verified: false,
+        reason: 'Malformed specialist result: empty summary with no tool executions or artifacts.',
+      };
+    }
+    const verified =
+      result.verified !== undefined
+        ? Boolean(result.verified)
+        : hasArtifacts || hasTools || hasSummary;
+    return { valid: true, verified };
+  }
+  return { valid: true, verified: false };
 }
 
 export interface SubtaskExecutor {
@@ -115,9 +189,19 @@ export class MultiAgentOrchestrator {
   public cancelRun(runId: string, pauseForResume = false): boolean {
     const controller = this.activeControllers.get(runId);
     const run = this.getRun(runId);
-    if (run && pauseForResume) {
-      run.phase = 'paused';
-      run.resumable = true;
+    if (run) {
+      const reason = pauseForResume
+        ? 'Paused by user for later resumption.'
+        : 'Cancelled by user.';
+      for (const subtask of run.subtasks) {
+        if (subtask.status === 'running' || subtask.status === 'queued' || subtask.status === 'reassigned') {
+          subtask.status = pauseForResume ? 'interrupted' : 'cancelled';
+          subtask.interruptionReason = reason;
+        }
+      }
+      run.phase = pauseForResume ? 'paused' : 'cancelled';
+      run.resumable = pauseForResume || run.subtasks.some((s) => s.status !== 'completed');
+      run.interruptionReason = reason;
       run.updatedAt = Date.now();
       this.persistAndEmit(run);
     }
@@ -151,6 +235,7 @@ export class MultiAgentOrchestrator {
       tokensUsed: 0,
       replanCount: 0,
       resumable: true,
+      checkpointId: runId,
       createdAt: now,
       updatedAt: now,
     };
@@ -168,7 +253,7 @@ export class MultiAgentOrchestrator {
         signal: controller.signal,
       });
 
-      const subtasks = this.normalizeSubtasks(rawSteps, limits);
+      const subtasks = this.normalizeSubtasks(runId, rawSteps, limits);
       run.subtasks = subtasks;
       run.phase = 'delegating';
       this.persistAndEmit(run);
@@ -211,14 +296,102 @@ export class MultiAgentOrchestrator {
       updatedAt: Date.now(),
     };
 
-    // Reset interrupted subtasks while preserving already completed subtasks
+    // Reset interrupted/unfinished subtasks while strictly preserving already completed subtasks
     for (const subtask of run.subtasks) {
-      if (subtask.status === 'running' || subtask.status === 'queued' || subtask.status === 'cancelled') {
+      if (subtask.status === 'completed') {
+        continue;
+      }
+      if (
+        subtask.status === 'running' ||
+        subtask.status === 'queued' ||
+        subtask.status === 'interrupted' ||
+        subtask.status === 'cancelled' ||
+        subtask.status === 'reassigned'
+      ) {
         subtask.status = 'pending';
-      } else if (subtask.status === 'failed' && subtask.attempt < subtask.maxAttempts) {
+        subtask.interruptionReason = undefined;
+      } else if (
+        subtask.status === 'failed' &&
+        subtask.retryableFailure !== false &&
+        subtask.attempt < subtask.maxAttempts
+      ) {
         subtask.status = 'pending';
       }
     }
+
+    run.phase = 'executing';
+    run.interruptionReason = undefined;
+    const controller = new AbortController();
+    this.activeControllers.set(runId, controller);
+    this.activeRuns.set(runId, run);
+    this.persistAndEmit(run);
+
+    try {
+      return await this.executeRunLoop(run, routingContext, controller);
+    } catch (err: any) {
+      if (controller.signal.aborted) {
+        if ((run.phase as AgentProtocol.OrchestrationPhase) !== 'paused') {
+          run.phase = 'cancelled';
+        }
+      } else {
+        run.phase = 'failed';
+        run.error = err?.message || String(err);
+      }
+      run.updatedAt = Date.now();
+      this.persistAndEmit(run);
+      return run;
+    } finally {
+      this.activeControllers.delete(runId);
+    }
+  }
+
+  /**
+   * Safely retries a single failed, interrupted, or cancelled child subtask
+   * without rerunning already completed sibling subtasks.
+   */
+  public async retrySubtask(
+    runId: string,
+    subtaskId: string,
+    routingContext: RoutingContext,
+    newAgentId?: string
+  ): Promise<AgentProtocol.OrchestrationRunState> {
+    const existing = this.getRun(runId);
+    if (!existing) {
+      throw new Error(`Orchestration run '${runId}' not found`);
+    }
+    if (existing.phase === 'completed') {
+      throw new Error(`Orchestration run '${runId}' is already completed.`);
+    }
+    if (this.activeControllers.has(runId)) {
+      throw new Error(`Orchestration run '${runId}' is currently active.`);
+    }
+
+    const run: AgentProtocol.OrchestrationRunState = {
+      ...existing,
+      agentId: newAgentId || existing.agentId,
+      error: undefined,
+      interruptionReason: undefined,
+      updatedAt: Date.now(),
+    };
+
+    const target = run.subtasks.find((s) => s.id === subtaskId);
+    if (!target) {
+      throw new Error(`Subtask '${subtaskId}' not found in run '${runId}'`);
+    }
+    if (target.status === 'completed') {
+      throw new Error(`Subtask '${subtaskId}' is already completed and will not be rerun.`);
+    }
+    if (target.status === 'failed' && target.retryableFailure === false) {
+      throw new Error(
+        `Subtask '${subtaskId}' failed with a non-retryable error (${target.failureCategory || 'policy/auth'}): ${target.error || 'cannot retry safely'}`
+      );
+    }
+
+    // Grant one bounded additional attempt for this specific child without touching completed siblings
+    target.status = 'pending';
+    target.error = undefined;
+    target.interruptionReason = undefined;
+    target.maxAttempts = Math.max(target.maxAttempts, target.attempt + 1);
 
     run.phase = 'executing';
     const controller = new AbortController();
@@ -246,6 +419,7 @@ export class MultiAgentOrchestrator {
   }
 
   private normalizeSubtasks(
+    runId: string,
     rawSteps: Array<{
       id?: string;
       title: string;
@@ -258,14 +432,30 @@ export class MultiAgentOrchestrator {
     limits: AgentProtocol.OrchestrationLimits
   ): AgentProtocol.OrchestrationSubtask[] {
     const capped = rawSteps.slice(0, limits.maxSubtasks);
-    const idMap = new Map<string, string>();
-    const subtasks: AgentProtocol.OrchestrationSubtask[] = capped.map((step, idx) => {
+    const seenIds = new Set<string>();
+    const seenDelegationIds = new Set<string>();
+    const subtasks: AgentProtocol.OrchestrationSubtask[] = [];
+
+    for (let idx = 0; idx < capped.length; idx++) {
+      const step = capped[idx];
       const normalizedId = step.id && step.id.trim() ? step.id.trim() : `task-${idx + 1}`;
-      idMap.set(normalizedId, normalizedId);
       const role = VALID_ROLES.has(step.role) ? step.role : 'developer';
-      return {
+      const title = step.title || `Subtask ${idx + 1}`;
+      const delegationId = computeStableDelegationId(runId, normalizedId, role, title);
+
+      // Deduplicate accidental duplicate subtask IDs or identical delegations
+      if (seenIds.has(normalizedId) || seenDelegationIds.has(delegationId)) {
+        continue;
+      }
+      seenIds.add(normalizedId);
+      seenDelegationIds.add(delegationId);
+
+      subtasks.push({
         id: normalizedId,
-        title: step.title || `Subtask ${idx + 1}`,
+        delegationId,
+        parentTaskId: runId,
+        checkpointId: runId,
+        title,
         description: step.description || step.title || 'Execute assigned subtask',
         role,
         dependsOn: Array.isArray(step.dependsOn) ? step.dependsOn : [],
@@ -274,8 +464,8 @@ export class MultiAgentOrchestrator {
         status: 'pending',
         attempt: 0,
         maxAttempts: Math.max(1, limits.maxRetriesPerSubtask + 1),
-      };
-    });
+      });
+    }
 
     // Ensure valid dependency references (no self-deps or missing IDs)
     const validIds = new Set(subtasks.map((s) => s.id));
@@ -304,10 +494,30 @@ export class MultiAgentOrchestrator {
       return run;
     }
 
+    const completed = run.subtasks.filter((s) => s.status === 'completed');
     const failed = run.subtasks.filter((s) => s.status === 'failed');
-    if (failed.length > 0) {
-      run.phase = 'failed';
-      run.error = `Subtask(s) failed: ${failed.map((f) => `${f.id} (${f.error || 'error'})`).join(', ')}`;
+    const unresolved = run.subtasks.filter(
+      (s) => s.status !== 'completed' && s.status !== 'skipped'
+    );
+
+    if (failed.length > 0 || unresolved.length > 0) {
+      const hasRetryableFailure = failed.some((f) => f.retryableFailure !== false);
+      if (completed.length > 0) {
+        run.phase = 'partially_completed';
+        run.resumable = hasRetryableFailure || unresolved.some((u) => u.status !== 'failed');
+        run.error = `${completed.length}/${run.subtasks.length} subtask(s) succeeded; ${failed.length} failed: ${failed
+          .map((f) => `${f.id} (${f.error || 'error'})`)
+          .join(', ')}`;
+        run.aggregatedSummary = [
+          `Partially completed (${completed.length}/${run.subtasks.length} subtasks verified):`,
+          ...completed.map((c) => `- [completed] ${c.id} (${c.role}): ${(c.resultSummary || 'Done').slice(0, 180)}`),
+          ...failed.map((f) => `- [failed] ${f.id} (${f.role}): ${f.error || 'Failed'}`),
+        ].join('\n');
+      } else {
+        run.phase = 'failed';
+        run.resumable = hasRetryableFailure;
+        run.error = `Subtask(s) failed: ${failed.map((f) => `${f.id} (${f.error || 'error'})`).join(', ')}`;
+      }
       run.updatedAt = Date.now();
       this.persistAndEmit(run);
       return run;
@@ -315,6 +525,10 @@ export class MultiAgentOrchestrator {
 
     // Integrate & Verify
     run.phase = 'integrating';
+    run.aggregatedSummary = [
+      `Completed ${completed.length}/${run.subtasks.length} specialist subtasks:`,
+      ...completed.map((c) => `- [${c.role}] ${c.title}: ${(c.resultSummary || 'Completed').slice(0, 180)}`),
+    ].join('\n');
     this.persistAndEmit(run);
 
     if (this.verifier) {
@@ -380,10 +594,16 @@ export class MultiAgentOrchestrator {
       const completedIds = new Set(
         run.subtasks.filter((s) => s.status === 'completed').map((s) => s.id)
       );
+      const completedDelegationIds = new Set(
+        run.subtasks
+          .filter((s) => s.status === 'completed' && s.delegationId)
+          .map((s) => s.delegationId!)
+      );
 
       const ready = run.subtasks.filter(
         (s) =>
           s.status === 'pending' &&
+          (!s.delegationId || !completedDelegationIds.has(s.delegationId)) &&
           s.dependsOn.every((dep) => completedIds.has(dep)) &&
           !runningTasks.has(s.id)
       );
@@ -479,17 +699,33 @@ export class MultiAgentOrchestrator {
 
         if (controller.signal.aborted) {
           subtask.status =
-            (run.phase as AgentProtocol.OrchestrationPhase) === 'paused' ? 'pending' : 'cancelled';
+            (run.phase as AgentProtocol.OrchestrationPhase) === 'paused' ? 'interrupted' : 'cancelled';
+          subtask.interruptionReason = run.interruptionReason || 'Execution aborted.';
           this.persistAndEmit(run);
           return;
         }
 
-        if (result.success) {
+        // Preserve child plan and tool history even on partial/failed attempts
+        if (result.plan) subtask.plan = result.plan;
+        if (result.completedToolCalls) subtask.completedToolCalls = result.completedToolCalls;
+
+        // Validate specialist result integrity (reject empty/malformed/contradictory claims)
+        const validation = validateSpecialistResult(result);
+        const effectiveSuccess = result.success && validation.valid;
+        const effectiveError = !validation.valid
+          ? validation.reason || 'Malformed specialist result'
+          : result.error;
+
+        if (effectiveSuccess) {
           this.router.recordOutcome(decision.selectedSpecialistId, true);
           subtask.status = 'completed';
           subtask.completedAt = Date.now();
           subtask.resultSummary = result.summary;
           subtask.artifactsModified = result.artifactsModified;
+          subtask.verified = validation.verified;
+          subtask.retryableFailure = undefined;
+          subtask.failureCategory = undefined;
+          subtask.error = undefined;
 
           this.appendMessage(run, {
             id: randomUUID(),
@@ -507,11 +743,19 @@ export class MultiAgentOrchestrator {
           return;
         }
 
-        // Failure path: record and attempt fallback reassignment
-        subtask.error = result.error || 'Subtask execution failed';
+        // Failure path: classify retryable vs non-retryable and preserve partial/sibling results
+        subtask.error = effectiveError || 'Subtask execution failed';
+        const classified = classifyChildFailure(
+          subtask.error,
+          result.retryable,
+          result.failureCategory
+        );
+        subtask.retryableFailure = classified.retryable;
+        subtask.failureCategory = classified.category;
+        subtask.verified = false;
         excluded.add(decision.selectedSpecialistId);
 
-        if (subtask.attempt < subtask.maxAttempts && !controller.signal.aborted) {
+        if (classified.retryable && subtask.attempt < subtask.maxAttempts && !controller.signal.aborted) {
           subtask.status = 'reassigned';
           decision = this.router.selectFallback(decision.selectedSpecialistId, subtask, {
             ...routingContext,
@@ -534,16 +778,23 @@ export class MultiAgentOrchestrator {
           subtask.status = 'failed';
           subtask.completedAt = Date.now();
           this.persistAndEmit(run);
+          return;
         }
       } catch (err: any) {
         if (controller.signal.aborted) {
-          subtask.status = run.phase === 'paused' ? 'pending' : 'cancelled';
+          subtask.status = run.phase === 'paused' ? 'interrupted' : 'cancelled';
+          subtask.interruptionReason = run.interruptionReason || 'Execution aborted.';
           this.persistAndEmit(run);
           return;
         }
-        subtask.error = err?.message || String(err);
+        const errText = err?.message || String(err);
+        subtask.error = errText;
+        const classified = classifyChildFailure(errText);
+        subtask.retryableFailure = classified.retryable;
+        subtask.failureCategory = classified.category;
+        subtask.verified = false;
         excluded.add(decision.selectedSpecialistId);
-        if (subtask.attempt < subtask.maxAttempts) {
+        if (classified.retryable && subtask.attempt < subtask.maxAttempts) {
           subtask.status = 'reassigned';
           decision = this.router.selectFallback(decision.selectedSpecialistId, subtask, {
             ...routingContext,
@@ -554,6 +805,7 @@ export class MultiAgentOrchestrator {
           subtask.status = 'failed';
           subtask.completedAt = Date.now();
           this.persistAndEmit(run);
+          return;
         }
       }
     }

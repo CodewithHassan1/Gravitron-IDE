@@ -2,6 +2,7 @@ import { registerPrimaryViews } from '../components/ide/views/PrimaryViews';
 import { registerSecondaryViews } from '../components/ide/views/SecondaryViews';
 import { registerDefaultSettingRenderers } from '../components/ide/settings/SettingsSetup';
 import { registerRepositorySettings } from '../components/ide/settings/RepositorySettingsSetup';
+import { registerEditorSettings } from '../components/ide/settings/EditorSettingsSetup';
 import { registerGitSettings } from '../components/ide/settings/GitSettingsSetup';
 import { registerAISettings } from '../components/ide/settings/AISettingsSetup';
 import { registerGitCommands } from '../components/ide/scm/SCMCommandsSetup';
@@ -68,6 +69,7 @@ export async function bootstrapCore(onStage?: (stage: string) => void) {
   onStage?.('Initializing Settings Registry...');
   await delay();
   registerDefaultSettingRenderers();
+  registerEditorSettings();
   registerRepositorySettings();
   registerGitSettings();
   registerAISettings();

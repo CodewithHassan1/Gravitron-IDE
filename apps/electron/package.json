@@ -63,6 +63,10 @@
       {
         "from": "resources/llama-runtime",
         "to": "llama-runtime"
+      },
+      {
+        "from": "node_modules/typescript/lib",
+        "to": "typescript/lib"
       }
     ],
     "npmRebuild": false,

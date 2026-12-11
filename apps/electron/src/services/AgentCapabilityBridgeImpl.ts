@@ -1,9 +1,13 @@
 import { AgentProtocol, Channels, IntelligenceProtocol } from '@ag/protocol';
 import { randomUUID } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import { IWorkspaceService } from './IWorkspaceService';
 import { IWorkspaceExecutionService } from './execution/IWorkspaceExecutionService';
 import { IntelligenceManager } from './IntelligenceManager';
+import { AgentCheckpointService, resolveSafeWorkspacePath } from './security/AgentCheckpointService';
 import { AgentTimeoutSettingsStore } from './security/AgentTimeoutSettingsStore';
+import { ExecutionPolicyService } from './security/ExecutionPolicyService';
 
 interface ActiveCommandController {
   commandId: string;
@@ -38,7 +42,7 @@ interface ActiveCommandController {
 }
 
 function isPolicyOrLimitError(message: string): boolean {
-  return /TERMINAL_RESOURCE_LIMIT_EXCEEDED|POLICY|UNAUTHORIZED|FORBIDDEN|DENIED|BLOCKED|OUTSIDE WORKSPACE/i.test(
+  return /TERMINAL_RESOURCE_LIMIT_EXCEEDED|POLICY|UNAUTHORIZED|FORBIDDEN|DENIED|BLOCKED|OUTSIDE WORKSPACE|ISOLATION_UNAVAILABLE|ISOLATION_POLICY_VIOLATION|ISOLATION_PATH_VIOLATION|ISOLATION_CONFIG_ERROR/i.test(
     message
   );
 }
@@ -47,18 +51,93 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
   private readHandler: (payload: any, ctx?: any) => Promise<any>;
   private writeHandler: (payload: any, ctx?: any) => Promise<any>;
   private timeoutSettingsStore: AgentTimeoutSettingsStore;
+  private checkpointService?: AgentCheckpointService;
+  private executionPolicyService?: ExecutionPolicyService;
+  private onCheckpointUpdated?: (
+    checkpoint: AgentProtocol.AgentRunCheckpoint,
+    agentId: string,
+    workspaceId: string
+  ) => void;
   private activeCommands = new Map<string, ActiveCommandController>();
 
   constructor(
     private workspaceService: IWorkspaceService,
     private workspaceExecutionService: IWorkspaceExecutionService,
     private intelligenceManager: IntelligenceManager,
-    timeoutSettingsStore?: AgentTimeoutSettingsStore
+    timeoutSettingsStore?: AgentTimeoutSettingsStore,
+    checkpointService?: AgentCheckpointService,
+    onCheckpointUpdated?: (
+      checkpoint: AgentProtocol.AgentRunCheckpoint,
+      agentId: string,
+      workspaceId: string
+    ) => void,
+    executionPolicyService?: ExecutionPolicyService
   ) {
     const handlers = this.workspaceService.registerHandlers();
     this.readHandler = handlers.find((h) => h.channel === Channels.Workspace.ReadFile)!.handler;
     this.writeHandler = handlers.find((h) => h.channel === Channels.Workspace.WriteFile)!.handler;
     this.timeoutSettingsStore = timeoutSettingsStore || new AgentTimeoutSettingsStore();
+    this.checkpointService = checkpointService;
+    this.onCheckpointUpdated = onCheckpointUpdated;
+    this.executionPolicyService = executionPolicyService;
+  }
+
+  private async resolveWorkspaceRootPath(workspaceId: string): Promise<string> {
+    if (typeof (this.workspaceService as any)?.workspaceInfo === 'function') {
+      try {
+        const info = await (this.workspaceService as any).workspaceInfo(workspaceId);
+        if (info?.path && typeof info.path === 'string') {
+          return info.path;
+        }
+      } catch {
+        // Fallback to workspaceId when workspaceInfo isn't mocked
+      }
+    }
+    return workspaceId;
+  }
+
+  public async evaluateToolPermission(
+    context: AgentProtocol.AgentCapabilityContext,
+    request: {
+      toolName: string;
+      arguments: unknown;
+      autoApproveRequested?: boolean;
+      isLongRunningCommand?: boolean;
+    }
+  ): Promise<AgentProtocol.ToolPermissionEvaluation> {
+    if (!this.executionPolicyService) {
+      return {
+        decision: request.autoApproveRequested ? 'allow' : 'ask',
+        category: 'terminal_execute',
+        riskLevel: 'high',
+        workspaceTrust: 'untrusted',
+        canonicalWorkspaceId: context.workspaceId,
+        approvalSource: 'manual_required',
+        reason: 'Execution policy service unavailable; requiring manual approval.',
+        executionEnvironment: 'local_host_unsandboxed',
+        allowedScopes: ['once', 'deny_once'],
+        resourceSummary: request.toolName,
+        destructive: false,
+      };
+    }
+    const workspacePath = await this.resolveWorkspaceRootPath(context.workspaceId);
+    return this.executionPolicyService.evaluateToolPermission({
+      workspacePath,
+      sessionId: context.agentId,
+      toolName: request.toolName,
+      arguments: request.arguments,
+      autoApproveRequested: request.autoApproveRequested,
+      isLongRunningCommand: request.isLongRunningCommand,
+    });
+  }
+
+  public async recordToolAudit(
+    entry: Omit<AgentProtocol.ExecutionAuditEntry, 'auditId' | 'timestamp' | 'canonicalWorkspaceId'> & {
+      canonicalWorkspaceId?: string;
+    }
+  ): Promise<void> {
+    if (!this.executionPolicyService) return;
+    this.executionPolicyService.recordAuditEvent(entry);
   }
 
   public getTimeoutPolicy(): AgentProtocol.AgentTimeoutPolicy {
@@ -125,17 +204,80 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
 
   public async readFile(
     context: AgentProtocol.AgentCapabilityContext,
-    path: string
+    filePath: string
   ): Promise<string> {
-    return await this.readHandler({ workspaceId: context.workspaceId, path });
+    if (this.executionPolicyService) {
+      const workspacePath = await this.resolveWorkspaceRootPath(context.workspaceId);
+      const evalRes = this.executionPolicyService.evaluateToolPermission({
+        workspacePath,
+        sessionId: context.agentId,
+        toolName: 'read_file',
+        arguments: { path: filePath },
+      });
+      if (evalRes.decision === 'deny') {
+        throw new Error(`POLICY_DENIED: ${evalRes.reason}`);
+      }
+    }
+    return await this.readHandler({ workspaceId: context.workspaceId, path: filePath });
   }
 
   public async writeFile(
     context: AgentProtocol.AgentCapabilityContext,
-    path: string,
+    filePath: string,
     content: string | Uint8Array
   ): Promise<void> {
-    return await this.writeHandler({ workspaceId: context.workspaceId, path, content });
+    if (this.executionPolicyService) {
+      const workspacePath = await this.resolveWorkspaceRootPath(context.workspaceId);
+      const evalRes = this.executionPolicyService.evaluateToolPermission({
+        workspacePath,
+        sessionId: context.agentId,
+        toolName: 'write_file',
+        arguments: { path: filePath },
+      });
+      if (evalRes.decision === 'deny') {
+        throw new Error(`POLICY_DENIED: ${evalRes.reason}`);
+      }
+    }
+    if (!this.checkpointService) {
+      return await this.writeHandler({
+        workspaceId: context.workspaceId,
+        path: filePath,
+        content,
+      });
+    }
+
+    let handlerResult: any;
+    const afterText =
+      typeof content === 'string' ? content : Buffer.from(content).toString('utf8');
+    const checkpoint = await this.checkpointService.runFileWrite({
+      agentId: context.agentId,
+      workspaceId: context.workspaceId,
+      filePath,
+      readExisting: async () => {
+        try {
+          const existing = await this.readHandler({
+            workspaceId: context.workspaceId,
+            path: filePath,
+          });
+          return {
+            exists: typeof existing === 'string',
+            content: typeof existing === 'string' ? existing : '',
+          };
+        } catch {
+          return { exists: false };
+        }
+      },
+      performWrite: async () => {
+        handlerResult = await this.writeHandler({
+          workspaceId: context.workspaceId,
+          path: filePath,
+          content,
+        });
+      },
+      afterContent: afterText,
+    });
+    this.onCheckpointUpdated?.(checkpoint, checkpoint.agentId, context.workspaceId);
+    return handlerResult;
   }
 
   private emitExecutionSnapshot(
@@ -408,15 +550,80 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
     this.emitExecutionSnapshot(controller);
 
     let session: Awaited<ReturnType<IWorkspaceExecutionService['execute']>>;
+    let resolvedIsolationMode: AgentProtocol.WorkspaceIsolationMode = 'local_host_unsandboxed';
+    let resolvedBackend: 'local' | 'docker' = 'local';
     try {
-      session = await this.workspaceExecutionService.execute({
-        workspaceId: context.workspaceId,
-        target: {
-          kind: 'local',
-        },
-        shellOverride,
-        cwdOverride: cwd,
-      });
+      const workspacePath = await this.resolveWorkspaceRootPath(context.workspaceId);
+      let evalCategory: AgentProtocol.ToolPermissionCategory | undefined;
+      if (this.executionPolicyService) {
+        const evalRes = this.executionPolicyService.evaluateToolPermission({
+          workspacePath,
+          sessionId: context.agentId,
+          toolName: 'execute_command',
+          arguments: { command, cwd },
+        });
+        evalCategory = evalRes.category;
+        if (evalRes.decision === 'deny') {
+          throw new Error(`POLICY_DENIED: ${evalRes.reason}`);
+        }
+        const wsPolicy = this.executionPolicyService.getWorkspacePolicy(
+          workspacePath,
+          context.agentId
+        );
+        resolvedIsolationMode = wsPolicy.isolationMode || 'local_host_unsandboxed';
+      }
+
+      let safeCwd = cwd;
+      let resolvedRoot: string | undefined;
+      if (workspacePath && fs.existsSync(workspacePath)) {
+        resolvedRoot = fs.realpathSync(path.resolve(workspacePath));
+      }
+      if (cwd && cwd.trim() && resolvedRoot) {
+        const candidate = path.isAbsolute(cwd.trim())
+          ? path.resolve(cwd.trim())
+          : resolveSafeWorkspacePath(resolvedRoot, cwd.trim());
+        const rel = path.relative(resolvedRoot, candidate);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          throw new Error(`OUTSIDE WORKSPACE: Command cwd '${cwd}' escapes workspace root.`);
+        }
+        safeCwd = candidate;
+      }
+
+      if (resolvedIsolationMode === 'docker_isolated') {
+        if (!resolvedRoot) {
+          throw new Error(
+            `ISOLATION_CONFIG_ERROR: Cannot isolate workspace '${context.workspaceId}' because host directory does not exist.`
+          );
+        }
+        resolvedBackend = 'docker';
+        const containerShellOverride = {
+          executable: '/bin/sh',
+          args: ['-c', command],
+        };
+        // Never silently fall back to LocalBackend if Docker isolation fails
+        session = await this.workspaceExecutionService.execute({
+          workspaceId: context.workspaceId,
+          target: {
+            kind: 'docker',
+            mode: 'isolated_sandbox',
+            hostWorkspacePath: resolvedRoot,
+            workingDirectory: safeCwd || resolvedRoot,
+            networkMode: evalCategory === 'network_access' ? 'bridge' : 'none',
+          },
+          shellOverride: containerShellOverride,
+          cwdOverride: safeCwd || resolvedRoot,
+        });
+      } else {
+        resolvedBackend = 'local';
+        session = await this.workspaceExecutionService.execute({
+          workspaceId: context.workspaceId,
+          target: {
+            kind: 'local',
+          },
+          shellOverride,
+          cwdOverride: safeCwd,
+        });
+      }
     } catch (err: any) {
       controller.cleanupTimers();
       controller.settled = true;
@@ -447,6 +654,8 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
           policyViolation: errMsg,
           extensions: [],
           canExtend: false,
+          executionBackend: resolvedBackend,
+          isolationMode: resolvedIsolationMode,
         };
       }
       throw err;
@@ -522,6 +731,8 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
               terminationResult: termResultStr,
               extensions: [...controller.extensions],
               canExtend: false,
+              executionBackend: resolvedBackend,
+              isolationMode: resolvedIsolationMode,
             });
           };
 
@@ -568,6 +779,8 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
               terminationResult: termResultStr,
               extensions: [...controller.extensions],
               canExtend: false,
+              executionBackend: resolvedBackend,
+              isolationMode: resolvedIsolationMode,
             });
             return true;
           };
@@ -663,6 +876,8 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
               elapsedMs,
               extensions: [...controller.extensions],
               canExtend: false,
+              executionBackend: resolvedBackend,
+              isolationMode: resolvedIsolationMode,
             });
           }) as any;
 
@@ -690,6 +905,15 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
         }
       );
 
+      if (this.checkpointService) {
+        const succeeded = outcomeResult.outcome === 'completed' && outcomeResult.exitCode === 0;
+        const updatedCheckpoint = this.checkpointService.recordCommandOutcome(
+          context.agentId,
+          context.workspaceId,
+          succeeded
+        );
+        this.onCheckpointUpdated?.(updatedCheckpoint, context.agentId, context.workspaceId);
+      }
       return outcomeResult;
     } finally {
       controller.cleanupTimers();

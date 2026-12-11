@@ -43,11 +43,16 @@ export class AgentStateMachine {
         return to === AgentState.CallingProvider || to === AgentState.Completed;
 
       case AgentState.CallingProvider:
-        return to === AgentState.Streaming || to === AgentState.Completed;
+        return (
+          to === AgentState.CallingProvider ||
+          to === AgentState.Streaming ||
+          to === AgentState.Completed
+        );
 
       case AgentState.Streaming:
         return (
           to === AgentState.ToolCallPending ||
+          to === AgentState.CallingProvider ||
           to === AgentState.Completed ||
           to === AgentState.Planning
         );

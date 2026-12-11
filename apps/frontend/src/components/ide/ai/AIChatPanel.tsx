@@ -12,6 +12,8 @@ import { useWorkspaceTreeStore } from '../../../stores/ide/workspaceTreeStore';
 import { cn } from '@/lib/utils';
 import { useRouter } from 'next/navigation';
 import { CommandExecutionCard, formatDurationReadable } from './CommandExecutionCard';
+import { CheckpointDiffReviewCard } from './CheckpointDiffReviewCard';
+import { WorkspaceTrustBanner } from './WorkspaceTrustBanner';
 import { AgentSettingsView, AgentSettingsSection } from './AgentSettingsView';
 import {
   PanelLeft,
@@ -59,6 +61,7 @@ import {
 } from 'lucide-react';
 import { useModelStore } from '../../../stores/useModelStore';
 import { modelManager } from '../../../services/models/ModelManager';
+import { useNotificationPreferencesStore } from '../../../stores/ide/notificationPreferencesStore';
 
 const MODEL_FRIENDLY_NAMES: Record<string, string> = {
   'gemini-2.5-flash': 'Gemini 2.5 Flash',
@@ -133,6 +136,12 @@ export function AIChatPanel() {
     conversations,
     customTitle,
     isPinned,
+    forkedFromConversationId,
+    forkedFromTitle,
+    worktreePath,
+    worktreeBranch,
+    compactedSummary,
+    sideQuestionEntries,
     agentId,
     state,
     statusReason,
@@ -142,17 +151,30 @@ export function AIChatPanel() {
     displayMessages,
     specialistActivities,
     orchestrationRun,
+    activeCheckpoint,
+    runCheckpoints,
+    stopReason,
+    resumable,
+    continuationCount,
+    maxContinuations,
+    retryingInfo,
     commandExecutions,
     commandExecutionOrder,
     processEvent,
     applySnapshot,
     beginRun,
     setError,
+    setRunCheckpoints,
     createNewConversation,
     selectConversation,
     renameConversation,
     togglePinConversation,
     archiveConversation,
+    unarchiveConversation,
+    forkConversation,
+    compactConversation,
+    recordSideQuestion,
+    clearSideQuestions,
     deleteConversation,
     hydrateConversations,
   } = useAgentStore();
@@ -176,6 +198,34 @@ export function AIChatPanel() {
   const authUserId = useAuthStore((s) => s.user?.id || null);
 
   useEffect(() => {
+    if (!agentId) return;
+    const notif = useNotificationPreferencesStore.getState();
+    if (state === AgentProtocol.AgentState.Completed) {
+      notif.notify({
+        eventKey: `agent-complete:${agentId}`,
+        category: 'agentTaskComplete',
+        title: 'Agent Task Completed',
+        message: fullTitle || 'Autonomous task completed.',
+      });
+    } else if (state === AgentProtocol.AgentState.Failed) {
+      const isAuthOrQuota = Boolean(lastError && /401|403|429|quota|auth|oauth|token/i.test(lastError));
+      notif.notify({
+        eventKey: `agent-failed:${agentId}`,
+        category: isAuthOrQuota ? 'providerAuthOrQuota' : 'agentTaskFailed',
+        title: isAuthOrQuota ? 'Provider Auth or Quota Error' : 'Agent Task Failed',
+        message: lastError || 'Task failed or was interrupted.',
+      });
+    } else if (state === AgentProtocol.AgentState.AwaitingApproval) {
+      notif.notify({
+        eventKey: `agent-approval:${agentId}:${activeToolName || 'tool'}`,
+        category: 'approvalRequired',
+        title: 'Approval Required',
+        message: `Agent requires approval for ${activeToolName || 'a privileged tool'}.`,
+      });
+    }
+  }, [agentId, state, lastError, activeToolName]);
+
+  useEffect(() => {
     void syncActiveUser(authUserId);
   }, [authUserId, syncActiveUser]);
 
@@ -195,6 +245,16 @@ export function AIChatPanel() {
     }
   }, [refreshLocalModels]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('default');
+
+  useEffect(() => {
+    if (!agentManager?.isAvailable()) return;
+    const wsFilter =
+      activeWorkspaceId && activeWorkspaceId !== 'default' ? activeWorkspaceId : undefined;
+    void agentManager
+      .listRunCheckpoints(wsFilter)
+      .then((cps) => setRunCheckpoints(cps || []))
+      .catch(() => {});
+  }, [agentManager, activeWorkspaceId, setRunCheckpoints]);
   const [multiAgentMode, setMultiAgentMode] = useState<boolean>(false);
 
   const [selectedProvider, setSelectedProvider] =
@@ -209,6 +269,11 @@ export function AIChatPanel() {
   const [searchQuery, setSearchQuery] = useState('');
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [showArchivedHistory, setShowArchivedHistory] = useState(false);
+  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [isTurnNavOpen, setIsTurnNavOpen] = useState(false);
+  const [isForkingWorktree, setIsForkingWorktree] = useState(false);
+  const [isSideQuestionOpen, setIsSideQuestionOpen] = useState(false);
+  const [sideQuestionInput, setSideQuestionInput] = useState('');
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const [activeSubmenu, setActiveSubmenu] = useState<'split' | 'copy' | null>(null);
   const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
@@ -532,14 +597,39 @@ export function AIChatPanel() {
     }
   };
 
+  const handleResumeCurrentTask = async () => {
+    if (!agentId || !agentManager || !agentManager.isAvailable()) return;
+    setErrorMessage(null);
+    setError(null);
+    try {
+      const res = await agentManager.resumeTask({ taskId: agentId });
+      useAgentStore.setState({
+        agentId: res.agentId,
+        state: AgentProtocol.AgentState.Planning,
+        statusReason: 'Resuming task from last verified safe state...',
+        lastError: null,
+        stopReason: null,
+        resumable: false,
+        lastSequence: 0,
+      });
+      showToast('Task resumed from last safe state.');
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to resume task.';
+      setErrorMessage(msg);
+      showToast(msg);
+    }
+  };
+
   const handleCancel = () => {
     if (
       orchestrationRun &&
       agentManager?.isAvailable() &&
-      !['completed', 'failed', 'cancelled', 'paused'].includes(orchestrationRun.phase)
+      !['completed', 'partially_completed', 'failed', 'cancelled', 'paused'].includes(
+        orchestrationRun.phase
+      )
     ) {
       void agentManager.cancelOrchestration(orchestrationRun.runId, true);
-      showToast('Orchestration paused (resumable from Planning view).');
+      showToast('Orchestration paused (resumable from Agent Tasks or Chat).');
       return;
     }
     if (agentId && agentManager && agentManager.isAvailable()) {
@@ -570,9 +660,25 @@ export function AIChatPanel() {
     showToast('New session ready.');
   };
 
-  const handleApproveTool = (approvalId: string, toolCallId: string, approved: boolean) => {
-    if (agentId && agentManager && agentManager.isAvailable()) {
-      agentManager.approveTool(agentId, approvalId, toolCallId, approved);
+  const handleApproveTool = (
+    approvalId: string,
+    toolCallId: string,
+    approved: boolean,
+    scope?: AgentProtocol.ApprovalDecisionScope
+  ) => {
+    const activePending = useAgentStore.getState().pendingApproval;
+    const targetAgentId = activePending?.agentId || agentId;
+    if (targetAgentId && agentManager && agentManager.isAvailable()) {
+      agentManager.approveTool(targetAgentId, approvalId, toolCallId, approved, scope);
+      useAgentStore.getState().resolvePendingApproval(approvalId);
+      if (activeWorkspaceId && activeWorkspaceId !== 'default') {
+        void agentManager
+          .getWorkspacePolicy(activeWorkspaceId, targetAgentId)
+          .then((pol) => {
+            if (pol) useAgentStore.getState().setWorkspacePolicy(pol);
+          })
+          .catch(() => {});
+      }
     }
   };
 
@@ -659,6 +765,62 @@ export function AIChatPanel() {
     setErrorMessage(null);
     showToast('Conversation archived');
     setIsMoreMenuOpen(false);
+  };
+
+  const handleForkCurrentWorkspace = () => {
+    const newId = forkConversation(activeConversationId);
+    setIsMoreMenuOpen(false);
+    if (newId) {
+      showToast('Forked conversation in current workspace');
+    } else {
+      showToast('Start a conversation before forking');
+    }
+  };
+
+  const handleForkIntoWorktree = async () => {
+    setIsMoreMenuOpen(false);
+    const gitApi = typeof window !== 'undefined' ? (window as any).agApi?.git : null;
+    const wsPath =
+      activeWorkspaceId && activeWorkspaceId !== 'default'
+        ? activeWorkspaceId
+        : WorkspaceManager.getActiveWorkspaceId?.();
+    if (!gitApi?.addWorktree || !wsPath) {
+      showToast('Open a Git repository workspace to fork into a worktree');
+      return;
+    }
+    setIsForkingWorktree(true);
+    try {
+      const wt = await gitApi.addWorktree(wsPath);
+      const newId = forkConversation(activeConversationId, {
+        workspaceId: wt.path,
+        worktreePath: wt.path,
+        worktreeBranch: wt.branch,
+      });
+      if (newId) {
+        showToast(`Forked into Git worktree (${wt.branch})`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to create Git worktree for fork');
+    } finally {
+      setIsForkingWorktree(false);
+    }
+  };
+
+  const userTurns = useMemo(
+    () =>
+      displayMessages
+        .map((m, idx) => ({ id: m.id, content: m.content, index: idx }))
+        .filter((_, i) => displayMessages[i].role === 'user'),
+    [displayMessages]
+  );
+
+  const jumpToTurn = (messageId: string) => {
+    setIsTurnNavOpen(false);
+    if (typeof document === 'undefined') return;
+    const el = document.querySelector(`[data-message-id="${messageId}"]`);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const handleCopyConversation = async () => {
@@ -799,8 +961,36 @@ export function AIChatPanel() {
     if (composerRef.current) {
       composerRef.current.style.height = '44px';
     }
+    if (trimmed.toLowerCase() === '/compact') {
+      const summary = compactConversation(activeConversationId);
+      showToast(
+        summary
+          ? `Conversation compacted (${summary.originalMessageCount} original turns preserved)`
+          : 'No messages to compact yet'
+      );
+      return;
+    }
+    const promptWithCompactContext = compactedSummary
+      ? `[Compacted Context]\n${compactedSummary.summaryText}\n\n[Continuation Request]\n${trimmed}`
+      : trimmed;
     useAgentStore.getState().addUserMessage(trimmed);
-    void handleStart(trimmed);
+    void handleStart(promptWithCompactContext);
+  };
+
+  const handleAskSideQuestion = () => {
+    const q = sideQuestionInput.trim();
+    if (!q) return;
+    setSideQuestionInput('');
+    const contextLines = [
+      `Active task: ${fullTitle || 'New Chat'} (${state})`,
+      plan?.steps?.length ? `Plan progress: ${plan.steps.filter((s) => s.status === 'completed').length}/${plan.steps.length} steps completed` : null,
+      activeCheckpoint ? `Checkpoint ${activeCheckpoint.checkpointId.slice(0, 8)}: ${activeCheckpoint.changes.length} file change(s)` : null,
+      lastError ? `Latest error: ${lastError}` : null,
+    ].filter(Boolean);
+    recordSideQuestion(
+      q,
+      `Isolated context note (main conversation & checkpoint untouched):\n${contextLines.join(' · ')}`
+    );
   };
 
   const isRunning =
@@ -1075,8 +1265,11 @@ export function AIChatPanel() {
             </button>
 
             {isHistoryOpen && (
-              <div className="absolute left-2 right-2 top-10 max-h-96 flex flex-col bg-[#161619] border border-zinc-800 rounded-xl shadow-2xl z-50 text-xs overflow-hidden">
-                <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+              <div
+                data-testid="conversation-history-drawer"
+                className="absolute left-2 right-2 top-10 max-h-96 flex flex-col bg-[#161619] border border-zinc-800 rounded-xl shadow-2xl z-50 text-xs overflow-hidden"
+              >
+                <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between gap-2">
                   <span className="font-semibold text-zinc-200">Conversations</span>
                   <button
                     type="button"
@@ -1086,13 +1279,34 @@ export function AIChatPanel() {
                     {showArchivedHistory ? 'Hide Archived' : 'Show Archived'}
                   </button>
                 </div>
+                <div className="px-2.5 py-1.5 border-b border-zinc-800/80 bg-[#121215]">
+                  <input
+                    type="text"
+                    data-testid="conversation-history-search"
+                    value={historySearchQuery}
+                    onChange={(e) => setHistorySearchQuery(e.target.value)}
+                    placeholder="Filter conversations by title, message, or state..."
+                    className="w-full px-2 py-1 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-primary"
+                  />
+                </div>
                 <div className="overflow-y-auto p-1.5 space-y-1">
                   {conversations
                     .filter((c) => (showArchivedHistory ? true : !c.archived))
+                    .filter((c) => {
+                      const q = historySearchQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (c.title || '').toLowerCase().includes(q) ||
+                        (c.worktreeBranch || '').toLowerCase().includes(q) ||
+                        String(c.state || '').toLowerCase().includes(q) ||
+                        c.displayMessages.some((m) => (m.content || '').toLowerCase().includes(q))
+                      );
+                    })
                     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
                     .map((conv) => (
                       <div
                         key={conv.id}
+                        data-testid={`history-item-${conv.id}`}
                         className={cn(
                           'group rounded-lg px-2.5 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors',
                           conv.id === activeConversationId
@@ -1107,13 +1321,33 @@ export function AIChatPanel() {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center space-x-1">
                             {conv.pinned && <Pin className="w-3 h-3 text-amber-400 shrink-0" />}
+                            {conv.forkedFromConversationId && (
+                              <GitBranch className="w-3 h-3 text-sky-400 shrink-0" />
+                            )}
                             <span className="font-medium truncate">{conv.title || 'New Chat'}</span>
                           </div>
-                          <div className="text-[10px] text-zinc-500 flex items-center space-x-2 mt-0.5">
+                          <div className="text-[10px] text-zinc-500 flex items-center flex-wrap gap-1.5 mt-0.5">
                             <span>{conv.displayMessages.length} msgs</span>
                             <span>•</span>
-                            <span>{conv.state}</span>
-                            {conv.archived && <span>• archived</span>}
+                            <span
+                              className={cn(
+                                conv.state === AgentProtocol.AgentState.Failed && 'text-red-400',
+                                conv.state === AgentProtocol.AgentState.AwaitingApproval && 'text-amber-400',
+                                (conv.state === AgentProtocol.AgentState.ExecutingTool ||
+                                  conv.state === AgentProtocol.AgentState.Planning ||
+                                  conv.state === AgentProtocol.AgentState.Streaming) &&
+                                  'text-sky-400',
+                                conv.state === AgentProtocol.AgentState.Completed && 'text-emerald-400'
+                              )}
+                            >
+                              {conv.state}
+                            </span>
+                            {conv.worktreeBranch && (
+                              <span className="text-sky-300 font-mono truncate max-w-[110px]">
+                                {conv.worktreeBranch}
+                              </span>
+                            )}
+                            {conv.archived && <span className="text-zinc-400">• archived</span>}
                           </div>
                         </div>
                         <div className="flex items-center space-x-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
@@ -1128,6 +1362,19 @@ export function AIChatPanel() {
                           >
                             <Pin className="w-3 h-3" />
                           </button>
+                          {conv.archived && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                unarchiveConversation(conv.id);
+                              }}
+                              title="Unarchive conversation"
+                              className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-emerald-300"
+                            >
+                              <Archive className="w-3 h-3" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1165,6 +1412,46 @@ export function AIChatPanel() {
           >
             <Search className="w-4 h-4" />
           </button>
+
+          {userTurns.length > 0 && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="conversation-turn-navigator-btn"
+                onClick={() => setIsTurnNavOpen(!isTurnNavOpen)}
+                title={`Jump to turn (${userTurns.length} turns)`}
+                className={cn(
+                  'p-1 rounded transition-colors',
+                  isTurnNavOpen
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                )}
+              >
+                <ListChecks className="w-4 h-4" />
+              </button>
+              {isTurnNavOpen && (
+                <div
+                  data-testid="conversation-turn-navigator"
+                  className="absolute left-0 top-8 w-64 max-h-72 overflow-y-auto bg-[#161619] border border-zinc-800 rounded-xl shadow-2xl p-1.5 z-50 text-xs space-y-0.5"
+                >
+                  <div className="px-2 py-1 text-[10px] font-semibold text-zinc-400 uppercase tracking-wider">
+                    Turn Navigator ({userTurns.length})
+                  </div>
+                  {userTurns.map((t, i) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => jumpToTurn(t.id)}
+                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-zinc-300 hover:text-zinc-100 flex items-center gap-2"
+                    >
+                      <span className="text-[10px] font-mono text-primary shrink-0">#{i + 1}</span>
+                      <span className="truncate text-[11px]">{t.content.trim().split('\n')[0]}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {isRenaming ? (
             <input
@@ -1240,6 +1527,58 @@ export function AIChatPanel() {
                 >
                   <Archive className="w-3.5 h-3.5 text-zinc-400" />
                   <span>Archive</span>
+                </button>
+
+                {/* 3b. Fork Conversation */}
+                <button
+                  data-testid="fork-conversation-btn"
+                  onClick={handleForkCurrentWorkspace}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-800/80 hover:text-zinc-100 flex items-center space-x-2.5 transition-colors cursor-pointer"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Fork Conversation</span>
+                </button>
+
+                {/* 3c. Fork into Git Worktree */}
+                <button
+                  data-testid="fork-worktree-btn"
+                  disabled={isForkingWorktree}
+                  onClick={() => void handleForkIntoWorktree()}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-800/80 hover:text-zinc-100 flex items-center space-x-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <FolderTree className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{isForkingWorktree ? 'Creating Worktree...' : 'Fork into Worktree'}</span>
+                </button>
+
+                {/* 3d. Compact Conversation (/compact) */}
+                <button
+                  data-testid="compact-conversation-btn"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    const s = compactConversation(activeConversationId);
+                    showToast(
+                      s
+                        ? `Compacted (${s.originalMessageCount} original turns preserved)`
+                        : 'No messages to compact yet'
+                    );
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-800/80 hover:text-zinc-100 flex items-center space-x-2.5 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                  <span>Compact (/compact)</span>
+                </button>
+
+                {/* 3e. Side Question (Isolated) */}
+                <button
+                  data-testid="side-question-toggle-btn"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    setIsSideQuestionOpen((prev) => !prev);
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-zinc-800/80 hover:text-zinc-100 flex items-center space-x-2.5 transition-colors cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>{isSideQuestionOpen ? 'Close Side Question' : 'Side Question'}</span>
                 </button>
 
                 {/* Separator */}
@@ -1391,8 +1730,135 @@ export function AIChatPanel() {
         </div>
       )}
 
+      {/* Fork Lineage Banner */}
+      {forkedFromConversationId && (
+        <div
+          data-testid="fork-lineage-banner"
+          className="px-3 py-1.5 border-b border-sky-900/50 bg-sky-950/25 flex items-center justify-between gap-2 text-[11px] text-sky-200 shrink-0"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <GitBranch className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span className="truncate">
+              Forked from{' '}
+              <button
+                type="button"
+                data-testid="fork-parent-link"
+                onClick={() => selectConversation(forkedFromConversationId)}
+                className="underline font-medium hover:text-white"
+              >
+                {forkedFromTitle || 'Original Conversation'}
+              </button>
+            </span>
+          </div>
+          {worktreeBranch && (
+            <span
+              title={worktreePath || worktreeBranch}
+              className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[10px] shrink-0"
+            >
+              {worktreeBranch}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Compacted Conversation Summary Card */}
+      {compactedSummary && (
+        <div
+          data-testid="compacted-summary-card"
+          className="mx-3 mt-2 rounded-xl border border-purple-800/50 bg-purple-950/20 p-2.5 text-[11px] text-purple-100 space-y-1 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-purple-300 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              Compacted Context Summary ({compactedSummary.originalMessageCount} original turns preserved)
+            </span>
+            {compactedSummary.checkpointId && (
+              <span className="font-mono text-[10px] text-purple-300/80">
+                CP:{compactedSummary.checkpointId.slice(0, 8)}
+              </span>
+            )}
+          </div>
+          <div className="text-zinc-200">
+            <strong>Objective:</strong> {compactedSummary.objective}
+          </div>
+          {compactedSummary.filesChanged.length > 0 && (
+            <div className="text-zinc-300 font-mono text-[10px]">
+              Files: {compactedSummary.filesChanged.join(', ')}
+            </div>
+          )}
+          {compactedSummary.outstandingTasks.length > 0 && (
+            <div className="text-amber-200 text-[10px]">
+              Outstanding: {compactedSummary.outstandingTasks.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Isolated Side-Question Drawer */}
+      {isSideQuestionOpen && (
+        <div
+          data-testid="side-question-drawer"
+          className="mx-3 mt-2 rounded-xl border border-cyan-800/60 bg-cyan-950/20 p-2.5 text-[11px] space-y-2 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-cyan-300">
+              Side Question (Isolated — does not modify main task or checkpoints)
+            </span>
+            <div className="flex items-center gap-2">
+              {sideQuestionEntries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearSideQuestions}
+                  className="text-[10px] text-zinc-400 hover:text-zinc-200 underline"
+                >
+                  Clear
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsSideQuestionOpen(false)}
+                className="text-[10px] text-cyan-300 hover:text-white underline"
+              >
+                Return to Main
+              </button>
+            </div>
+          </div>
+          {sideQuestionEntries.length > 0 && (
+            <div className="max-h-32 overflow-y-auto space-y-1.5">
+              {sideQuestionEntries.map((entry) => (
+                <div key={entry.id} className="rounded bg-zinc-900/70 p-1.5 border border-zinc-800">
+                  <div className="text-cyan-200 font-medium">Q: {entry.question}</div>
+                  <div className="text-zinc-300 whitespace-pre-wrap mt-0.5">{entry.answer}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              data-testid="side-question-input"
+              value={sideQuestionInput}
+              onChange={(e) => setSideQuestionInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleAskSideQuestion();
+              }}
+              placeholder="Ask a temporary side question..."
+              className="flex-1 px-2 py-1 rounded bg-zinc-900 border border-zinc-700 text-zinc-100 text-[11px] outline-none focus:border-cyan-400"
+            />
+            <button
+              type="button"
+              onClick={handleAskSideQuestion}
+              className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-medium"
+            >
+              Ask
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Messages Stream Area */}
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 select-text">
+        <WorkspaceTrustBanner workspaceId={activeWorkspaceId} agentId={agentId || undefined} />
         {showWelcome ? (
           <EmptyWelcomeState onSelectPrompt={(p) => handleStart(p, true)} />
         ) : (
@@ -1400,18 +1866,19 @@ export function AIChatPanel() {
             {plan && plan.steps && plan.steps.length > 0 && <AgentPlanCard plan={plan} />}
 
             {filteredMessages.map((msg, idx) => (
-              <MessageItem
-                key={msg.id}
-                message={msg}
-                onCopy={handleCopyMessage}
-                isCopied={copiedId === msg.id}
-                reaction={reactions[msg.id]}
-                onReaction={(type) => handleToggleReaction(msg.id, type)}
-                isActiveAssistant={
-                  isRunning && idx === filteredMessages.length - 1 && msg.role === 'assistant'
-                }
-                activeToolName={activeToolName}
-              />
+              <div key={msg.id} data-message-id={msg.id}>
+                <MessageItem
+                  message={msg}
+                  onCopy={handleCopyMessage}
+                  isCopied={copiedId === msg.id}
+                  reaction={reactions[msg.id]}
+                  onReaction={(type) => handleToggleReaction(msg.id, type)}
+                  isActiveAssistant={
+                    isRunning && idx === filteredMessages.length - 1 && msg.role === 'assistant'
+                  }
+                  activeToolName={activeToolName}
+                />
+              </div>
             ))}
 
             {specialistActivities.length > 0 && (
@@ -1522,6 +1989,44 @@ export function AIChatPanel() {
           <ApprovalBanner onApprove={handleApproveTool} />
         )}
 
+        {!showWelcome &&
+          (() => {
+            const matchedCheckpoint =
+              activeCheckpoint ||
+              (agentId
+                ? runCheckpoints.find((cp) => cp.agentId === agentId || cp.checkpointId === agentId)
+                : undefined);
+            if (!matchedCheckpoint) return null;
+            return (
+              <CheckpointDiffReviewCard
+                checkpoint={matchedCheckpoint}
+                workspaceId={activeWorkspaceId}
+                defaultExpanded={
+                  matchedCheckpoint.status !== 'active' && matchedCheckpoint.changes.length > 0
+                }
+              />
+            );
+          })()}
+
+        {!showWelcome && retryingInfo && isRunning && (
+          <div
+            data-testid="provider-retry-banner"
+            className="flex flex-wrap items-center justify-between gap-2 text-[11px] px-3 py-2 rounded-xl border border-amber-800/70 bg-amber-950/30 text-amber-200"
+          >
+            <span>
+              Recovering from temporary {retryingInfo.category} error (attempt {retryingInfo.attempt}/
+              {retryingInfo.maxAttempts})...
+            </span>
+            <button
+              type="button"
+              onClick={handleCancel}
+              className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-medium"
+            >
+              Cancel Recovery
+            </button>
+          </div>
+        )}
+
         {!showWelcome && (
           <AgentStatus
             state={state}
@@ -1530,6 +2035,125 @@ export function AIChatPanel() {
             onCancel={handleCancel}
           />
         )}
+
+        {!showWelcome && orchestrationRun && (
+          <div
+            data-testid="chat-orchestration-card"
+            className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-2.5 text-[11px] space-y-2 text-zinc-200"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="font-semibold text-zinc-100">
+                Multi-Agent Run:{' '}
+                <span className="uppercase text-[10px] text-primary">
+                  {orchestrationRun.phase.replace('_', ' ')}
+                </span>
+              </span>
+              <span className="text-[10px] text-zinc-400">
+                {orchestrationRun.subtasks.filter((s) => s.status === 'completed').length}/
+                {orchestrationRun.subtasks.length} specialists completed
+              </span>
+            </div>
+            <div className="space-y-1">
+              {orchestrationRun.subtasks.map((sub) => (
+                <div
+                  key={sub.id}
+                  className="flex items-center justify-between gap-2 text-[10px] px-2 py-1 rounded bg-zinc-950/60 border border-zinc-800/70"
+                >
+                  <span className="truncate">
+                    <span className="text-zinc-400">[{sub.role}]</span> {sub.title}
+                  </span>
+                  <span
+                    className={`shrink-0 uppercase text-[9px] font-semibold ${
+                      sub.status === 'completed'
+                        ? 'text-emerald-400'
+                        : sub.status === 'failed'
+                          ? 'text-red-400'
+                          : sub.status === 'interrupted' || sub.status === 'cancelled'
+                            ? 'text-amber-400'
+                            : 'text-zinc-400'
+                    }`}
+                  >
+                    {sub.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+            {(orchestrationRun.interruptionReason || orchestrationRun.error) && (
+              <div className="text-[10px] text-amber-300 leading-relaxed">
+                {orchestrationRun.interruptionReason || orchestrationRun.error}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {orchestrationRun.resumable &&
+                ['paused', 'partially_completed', 'failed', 'cancelled'].includes(
+                  orchestrationRun.phase
+                ) &&
+                agentManager?.isAvailable() && (
+                  <button
+                    type="button"
+                    data-testid="chat-resume-orchestration-btn"
+                    onClick={() => {
+                      void agentManager
+                        .resumeOrchestration({
+                          runId: orchestrationRun.runId,
+                          workspaceId: orchestrationRun.workspaceId,
+                        })
+                        .catch((err: any) => setError(err?.message || 'Resume failed'));
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-[10px] font-medium"
+                  >
+                    Resume Orchestration
+                  </button>
+                )}
+            </div>
+          </div>
+        )}
+
+        {!showWelcome &&
+          !isRunning &&
+          resumable &&
+          agentId &&
+          (state === AgentProtocol.AgentState.Failed ||
+            state === AgentProtocol.AgentState.Cancelled) && (
+            <div
+              data-testid="task-recovery-banner"
+              className="rounded-xl border border-amber-800/70 bg-amber-950/25 p-2.5 text-[11px] space-y-2 text-amber-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="font-semibold text-amber-300">
+                  {stopReason === 'iteration_limit'
+                    ? 'Iteration Limit Reached'
+                    : stopReason === 'partial_completed'
+                      ? 'Task Partially Completed'
+                      : stopReason === 'cancelled'
+                        ? 'Task Interrupted / Cancelled'
+                        : 'Task Paused After Recoverable Failure'}
+                </span>
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300">
+                  Continuation {continuationCount}/{maxContinuations}
+                </span>
+              </div>
+              {statusReason && (
+                <div className="text-[10px] text-zinc-300 leading-relaxed">{statusReason}</div>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleResumeCurrentTask()}
+                  className="px-2.5 py-1 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-[10px] font-medium transition-colors"
+                >
+                  {stopReason === 'iteration_limit' ? 'Continue Task' : 'Resume Task'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNewSession}
+                  className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-medium transition-colors"
+                >
+                  Start Fresh
+                </button>
+              </div>
+            </div>
+          )}
 
         {!showWelcome &&
           !isRunning &&
@@ -2689,9 +3313,15 @@ function EmptyWelcomeState({ onSelectPrompt }: { onSelectPrompt: (p: string) => 
 export function ApprovalBanner({
   onApprove,
 }: {
-  onApprove: (approvalId: string, toolCallId: string, approved: boolean) => void;
+  onApprove: (
+    approvalId: string,
+    toolCallId: string,
+    approved: boolean,
+    scope?: AgentProtocol.ApprovalDecisionScope
+  ) => void;
 }) {
   const pendingApproval = useAgentStore((s) => s.pendingApproval);
+  const pendingApprovalsCount = useAgentStore((s) => s.pendingApprovals.length);
   if (!pendingApproval) return null;
 
   const args = (pendingApproval.arguments as Record<string, any>) || {};
@@ -2706,37 +3336,164 @@ export function ApprovalBanner({
             ? 30
             : null;
 
+  const allowedScopes = pendingApproval.allowedScopes || ['once', 'deny_once'];
+  const canAllowSession = allowedScopes.includes('session');
+  const canAllowWorkspace = allowedScopes.includes('workspace');
+  const canDenyWorkspace = allowedScopes.includes('deny_workspace');
+  const isCritical = pendingApproval.riskLevel === 'critical';
+  const isLocalHostUnsandboxed = pendingApproval.executionEnvironment === 'local_host_unsandboxed';
+  const isDockerIsolated = pendingApproval.executionEnvironment === 'docker_isolated';
+
   return (
-    <div className="bg-amber-950/30 border border-amber-800/70 p-3 rounded-2xl my-3 shadow-md space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="font-semibold text-amber-300 flex items-center text-xs">
-          <AlertTriangle className="w-4 h-4 mr-1.5 text-amber-400" /> Tool Approval Required
+    <div
+      data-testid="tool-approval-banner"
+      className={cn(
+        'border p-3 rounded-2xl my-3 shadow-md space-y-2',
+        isCritical
+          ? 'bg-red-950/35 border-red-800/70'
+          : 'bg-amber-950/30 border-amber-800/70'
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <h3
+          className={cn(
+            'font-semibold flex items-center text-xs',
+            isCritical ? 'text-red-300' : 'text-amber-300'
+          )}
+        >
+          <AlertTriangle
+            className={cn('w-4 h-4 mr-1.5 shrink-0', isCritical ? 'text-red-400' : 'text-amber-400')}
+          />
+          <span>Tool Approval Required</span>
+          {pendingApproval.subtaskId && (
+            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[9px] text-zinc-300 font-mono">
+              Specialist: {pendingApproval.subtaskId}
+            </span>
+          )}
+          {pendingApprovalsCount > 1 && (
+            <span
+              data-testid="approval-queue-badge"
+              className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-900/60 border border-amber-700/70 text-[9px] text-amber-200 font-mono"
+            >
+              1 of {pendingApprovalsCount}
+            </span>
+          )}
         </h3>
-        {pendingApproval.toolName === 'execute_command' && requestedTimeoutSec !== null && (
-          <span className="px-2 py-0.5 rounded-full bg-amber-900/50 border border-amber-700/70 text-[10px] font-mono text-amber-200">
-            Timeout: {formatDurationReadable(requestedTimeoutSec * 1000)}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-1">
+          {pendingApproval.riskCategory && (
+            <span className="px-1.5 py-0.5 rounded bg-zinc-900/80 border border-zinc-700 text-[9px] font-mono uppercase text-zinc-200">
+              {pendingApproval.riskCategory.replace(/_/g, ' ')}
+            </span>
+          )}
+          {pendingApproval.riskLevel && (
+            <span
+              className={cn(
+                'px-1.5 py-0.5 rounded border text-[9px] font-semibold uppercase',
+                isCritical
+                  ? 'bg-red-950 text-red-200 border-red-700'
+                  : pendingApproval.riskLevel === 'high'
+                    ? 'bg-amber-950 text-amber-200 border-amber-700'
+                    : 'bg-zinc-900 text-zinc-300 border-zinc-700'
+              )}
+            >
+              {pendingApproval.riskLevel} risk
+            </span>
+          )}
+          {pendingApproval.workspaceTrust && (
+            <span className="px-1.5 py-0.5 rounded bg-zinc-900/80 border border-zinc-700 text-[9px] uppercase text-zinc-300">
+              {pendingApproval.workspaceTrust}
+            </span>
+          )}
+          {pendingApproval.toolName === 'execute_command' && requestedTimeoutSec !== null && (
+            <span className="px-1.5 py-0.5 rounded-full bg-amber-900/50 border border-amber-700/70 text-[9px] font-mono text-amber-200">
+              Timeout: {formatDurationReadable(requestedTimeoutSec * 1000)}
+            </span>
+          )}
+        </div>
       </div>
+
+      {isLocalHostUnsandboxed && (
+        <div className="text-[10px] text-amber-200 bg-amber-950/50 border border-amber-800/60 rounded-lg px-2 py-1">
+          Runs directly on your local host shell (unsandboxed). Review command carefully before approving.
+        </div>
+      )}
+
+      {isDockerIsolated && (
+        <div className="text-[10px] text-emerald-200 bg-emerald-950/50 border border-emerald-800/60 rounded-lg px-2 py-1">
+          Runs inside an ephemeral non-root Docker container (read-only rootfs, dropped capabilities, workspace mount only).
+        </div>
+      )}
+
+      {pendingApproval.reason && (
+        <div className="text-[11px] text-zinc-300 leading-snug">{pendingApproval.reason}</div>
+      )}
+
       <div className="text-xs space-y-1.5">
         <div className="bg-zinc-950 p-2 rounded-xl font-mono text-[11px] overflow-auto max-h-36 border border-zinc-800 text-zinc-400">
           <div className="font-bold text-primary mb-1">{pendingApproval.toolName}</div>
-          <pre>{JSON.stringify(pendingApproval.arguments, null, 2)}</pre>
+          <pre className="whitespace-pre-wrap break-all">
+            {JSON.stringify(pendingApproval.arguments, null, 2)}
+          </pre>
         </div>
       </div>
-      <div className="flex space-x-2 pt-1">
+
+      <div className="flex flex-wrap gap-1.5 pt-1">
         <button
-          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-200 text-xs font-medium transition-colors"
-          onClick={() => onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, false)}
-        >
-          Reject
-        </button>
-        <button
-          className="px-3 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-xs font-medium transition-colors"
-          onClick={() => onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, true)}
+          type="button"
+          className="px-2.5 py-1.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-[11px] font-medium transition-colors"
+          onClick={() =>
+            onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, true, 'once')
+          }
         >
           Approve Execution
         </button>
+        {canAllowSession && (
+          <button
+            type="button"
+            className="px-2.5 py-1.5 bg-cyan-900/60 hover:bg-cyan-800/70 border border-cyan-700/60 text-cyan-200 rounded-lg text-[11px] font-medium transition-colors"
+            onClick={() =>
+              onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, true, 'session')
+            }
+          >
+            Allow Session
+          </button>
+        )}
+        {canAllowWorkspace && (
+          <button
+            type="button"
+            className="px-2.5 py-1.5 bg-emerald-900/60 hover:bg-emerald-800/70 border border-emerald-700/60 text-emerald-200 rounded-lg text-[11px] font-medium transition-colors"
+            onClick={() =>
+              onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, true, 'workspace')
+            }
+          >
+            Allow Workspace
+          </button>
+        )}
+        <button
+          type="button"
+          className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-200 text-[11px] font-medium transition-colors"
+          onClick={() =>
+            onApprove(pendingApproval.approvalId, pendingApproval.toolCallId, false, 'deny_once')
+          }
+        >
+          Reject
+        </button>
+        {canDenyWorkspace && (
+          <button
+            type="button"
+            className="px-2.5 py-1.5 bg-red-950/60 hover:bg-red-900/70 border border-red-800/60 rounded-lg text-red-200 text-[11px] font-medium transition-colors"
+            onClick={() =>
+              onApprove(
+                pendingApproval.approvalId,
+                pendingApproval.toolCallId,
+                false,
+                'deny_workspace'
+              )
+            }
+          >
+            Always Deny
+          </button>
+        )}
       </div>
     </div>
   );

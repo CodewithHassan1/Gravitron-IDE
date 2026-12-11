@@ -11,6 +11,25 @@ function generateId(): string {
   return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface CompactedConversationSummary {
+  createdAt: number;
+  originalMessageCount: number;
+  objective: string;
+  decisions: string[];
+  filesChanged: string[];
+  outstandingTasks: string[];
+  checkpointId?: string | null;
+  forkedFromConversationId?: string | null;
+  summaryText: string;
+}
+
+export interface SideQuestionEntry {
+  id: string;
+  question: string;
+  answer: string;
+  createdAt: number;
+}
+
 export interface AgentConversationRecord {
   id: string;
   title: string;
@@ -29,6 +48,12 @@ export interface AgentConversationRecord {
   commandExecutions: Record<string, AgentProtocol.ActiveCommandExecutionSnapshot>;
   commandExecutionOrder: string[];
   lastSequence: number;
+  forkedFromConversationId?: string | null;
+  forkedFromTitle?: string | null;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  compactedSummary?: CompactedConversationSummary | null;
+  unread?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -120,11 +145,24 @@ function loadPersistedConversations(): AgentConversationRecord[] {
   }
 }
 
+export type PendingApprovalEntry = NonNullable<
+  AgentProtocol.AgentSnapshot['pendingApproval']
+> & {
+  agentId?: string;
+  subtaskId?: string;
+};
+
 interface AgentStateStore {
   activeConversationId: string;
   conversations: AgentConversationRecord[];
   customTitle: string | null;
   isPinned: boolean;
+  forkedFromConversationId: string | null;
+  forkedFromTitle: string | null;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  compactedSummary: CompactedConversationSummary | null;
+  sideQuestionEntries: SideQuestionEntry[];
   agentId: string | null;
   workspaceId: string | null;
   state: AgentProtocol.AgentState;
@@ -133,17 +171,32 @@ interface AgentStateStore {
   lastError: string | null;
   plan: AgentProtocol.AgentPlan | null;
   displayMessages: AgentProtocol.DisplayMessage[];
-  pendingApproval: AgentProtocol.AgentSnapshot['pendingApproval'] | null;
+  pendingApproval: PendingApprovalEntry | null;
+  pendingApprovals: PendingApprovalEntry[];
   specialistActivities: AgentProtocol.SpecialistDelegationPayload[];
   orchestrationRun: AgentProtocol.OrchestrationRunState | null;
   routingDecisions: AgentProtocol.RoutingDecision[];
   interAgentMessages: AgentProtocol.InterAgentMessage[];
+  activeCheckpoint: AgentProtocol.AgentRunCheckpoint | null;
+  runCheckpoints: AgentProtocol.AgentRunCheckpoint[];
+  workspacePolicy: AgentProtocol.WorkspaceTrustPolicyRecord | null;
+  stopReason: AgentProtocol.AgentStopReason | null;
+  resumable: boolean;
+  iterationCount: number;
+  maxIterations: number;
+  continuationCount: number;
+  maxContinuations: number;
+  retryingInfo: { attempt: number; maxAttempts: number; delayMs: number; category: string } | null;
   commandExecutions: Record<string, AgentProtocol.ActiveCommandExecutionSnapshot>;
   commandExecutionOrder: string[];
   lastSequence: number;
 
   beginRun: (workspaceId: string) => void;
   setError: (error: string | null) => void;
+  setRunCheckpoints: (checkpoints: AgentProtocol.AgentRunCheckpoint[]) => void;
+  upsertCheckpoint: (checkpoint: AgentProtocol.AgentRunCheckpoint) => void;
+  setWorkspacePolicy: (policy: AgentProtocol.WorkspaceTrustPolicyRecord | null) => void;
+  resolvePendingApproval: (approvalId: string) => void;
   applySnapshot: (snapshot: AgentProtocol.AgentSnapshot) => void;
   processEvent: (event: AgentProtocol.AgentEventEnvelope) => void;
   addUserMessage: (content: string) => void;
@@ -153,6 +206,18 @@ interface AgentStateStore {
   renameConversation: (title: string, conversationId?: string) => void;
   togglePinConversation: (conversationId?: string) => void;
   archiveConversation: (conversationId?: string) => void;
+  unarchiveConversation: (conversationId: string) => void;
+  forkConversation: (
+    sourceId?: string,
+    options?: {
+      workspaceId?: string | null;
+      worktreePath?: string | null;
+      worktreeBranch?: string | null;
+    }
+  ) => string | null;
+  compactConversation: (conversationId?: string) => CompactedConversationSummary | null;
+  recordSideQuestion: (question: string, answer: string) => void;
+  clearSideQuestions: () => void;
   deleteConversation: (conversationId: string) => void;
   hydrateConversations: () => void;
   clear: () => void;
@@ -185,6 +250,12 @@ function syncActiveRecord(
     commandExecutions: merged.commandExecutions,
     commandExecutionOrder: merged.commandExecutionOrder,
     lastSequence: merged.lastSequence,
+    forkedFromConversationId: merged.forkedFromConversationId ?? null,
+    forkedFromTitle: merged.forkedFromTitle ?? null,
+    worktreePath: merged.worktreePath ?? null,
+    worktreeBranch: merged.worktreeBranch ?? null,
+    compactedSummary: merged.compactedSummary ?? null,
+    unread: false,
     createdAt: current.conversations.find((c) => c.id === activeId)?.createdAt ?? now,
     updatedAt: now,
   };
@@ -221,6 +292,8 @@ function applyEventToSnapshotState(
     orchestrationRun?: AgentProtocol.OrchestrationRunState | null;
     routingDecisions?: AgentProtocol.RoutingDecision[];
     interAgentMessages?: AgentProtocol.InterAgentMessage[];
+    activeCheckpoint?: AgentProtocol.AgentRunCheckpoint | null;
+    runCheckpoints?: AgentProtocol.AgentRunCheckpoint[];
     commandExecutions: Record<string, AgentProtocol.ActiveCommandExecutionSnapshot>;
     commandExecutionOrder: string[];
     lastSequence: number;
@@ -244,6 +317,25 @@ function applyEventToSnapshotState(
         updates.state = payload.state;
       }
       updates.statusReason = payload.reason || null;
+      if (payload.stopReason !== undefined) {
+        (updates as any).stopReason = payload.stopReason;
+      }
+      if (payload.resumable !== undefined) {
+        (updates as any).resumable = payload.resumable;
+      }
+      if (payload.iterationCount !== undefined) {
+        (updates as any).iterationCount = payload.iterationCount;
+      }
+      if (payload.maxIterations !== undefined) {
+        (updates as any).maxIterations = payload.maxIterations;
+      }
+      if (payload.continuationCount !== undefined) {
+        (updates as any).continuationCount = payload.continuationCount;
+      }
+      if (payload.maxContinuations !== undefined) {
+        (updates as any).maxContinuations = payload.maxContinuations;
+      }
+      (updates as any).retryingInfo = payload.retrying || null;
 
       if (payload.state === AgentProtocol.AgentState.Failed) {
         updates.lastError = payload.reason || 'Agent execution failed.';
@@ -292,12 +384,25 @@ function applyEventToSnapshotState(
 
     case AgentProtocol.AgentEventType.ToolApprovalRequested: {
       const payload = event.payload as AgentProtocol.ToolApprovalRequestedEvent;
+      if (payload.approvalMode === 'policy_auto') {
+        updates.activeToolName = payload.toolName;
+        break;
+      }
       updates.pendingApproval = {
         approvalId: payload.approvalId,
         toolCallId: payload.toolCallId,
         toolName: payload.toolName,
         arguments: payload.arguments,
-      };
+        riskCategory: payload.riskCategory,
+        riskLevel: payload.riskLevel,
+        workspaceTrust: payload.workspaceTrust,
+        executionEnvironment: payload.executionEnvironment,
+        reason: payload.reason,
+        allowedScopes: payload.allowedScopes,
+        resourceSummary: payload.resourceSummary,
+        agentId: event.agentId,
+        subtaskId: event.agentId.includes('::') ? event.agentId.split('::')[1] : undefined,
+      } as PendingApprovalEntry;
       updates.activeToolName = payload.toolName;
       updates.state = AgentProtocol.AgentState.AwaitingApproval;
       updates.statusReason = `Waiting for approval to run ${payload.toolName}`;
@@ -384,6 +489,10 @@ function applyEventToSnapshotState(
         if (payload.run.phase === 'completed') {
           updates.state = AgentProtocol.AgentState.Completed;
           updates.statusReason = 'Multi-agent orchestration completed';
+        } else if (payload.run.phase === 'partially_completed') {
+          updates.state = AgentProtocol.AgentState.Failed;
+          updates.statusReason = payload.run.error || 'Multi-agent orchestration partially completed';
+          updates.lastError = payload.run.error || 'Some specialist subtasks failed';
         } else if (payload.run.phase === 'failed') {
           updates.state = AgentProtocol.AgentState.Failed;
           updates.lastError = payload.run.error || 'Orchestration failed';
@@ -415,6 +524,25 @@ function applyEventToSnapshotState(
       }
       break;
     }
+
+    case AgentProtocol.AgentEventType.CheckpointUpdated: {
+      const payload = event.payload as AgentProtocol.CheckpointUpdatedEvent;
+      if (payload?.checkpoint) {
+        updates.activeCheckpoint = payload.checkpoint;
+        const existingList = target.runCheckpoints || [];
+        const idx = existingList.findIndex((c) => c.checkpointId === payload.checkpoint.checkpointId);
+        if (idx >= 0) {
+          const nextList = [...existingList];
+          nextList[idx] = payload.checkpoint;
+          updates.runCheckpoints = nextList;
+        } else {
+          updates.runCheckpoints = [payload.checkpoint, ...existingList];
+        }
+      }
+      // Do not advance AgentSession sequence watermark from sideband checkpoint events
+      delete updates.lastSequence;
+      break;
+    }
   }
 
   return updates;
@@ -427,6 +555,12 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   conversations: [],
   customTitle: null,
   isPinned: false,
+  forkedFromConversationId: null,
+  forkedFromTitle: null,
+  worktreePath: null,
+  worktreeBranch: null,
+  compactedSummary: null,
+  sideQuestionEntries: [],
   agentId: null,
   workspaceId: null,
   state: AgentProtocol.AgentState.Idle,
@@ -436,10 +570,21 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   plan: null,
   displayMessages: [],
   pendingApproval: null,
+  pendingApprovals: [],
   specialistActivities: [],
   orchestrationRun: null,
   routingDecisions: [],
   interAgentMessages: [],
+  activeCheckpoint: null,
+  runCheckpoints: [],
+  workspacePolicy: null,
+  stopReason: null,
+  resumable: false,
+  iterationCount: 0,
+  maxIterations: 25,
+  continuationCount: 0,
+  maxContinuations: 3,
+  retryingInfo: null,
   commandExecutions: {},
   commandExecutionOrder: [],
   lastSequence: 0,
@@ -467,7 +612,13 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       activeToolName: null,
       lastError: null,
       pendingApproval: null,
+      pendingApprovals: [],
       specialistActivities: [],
+      activeCheckpoint: null,
+      stopReason: null,
+      resumable: false,
+      iterationCount: 0,
+      retryingInfo: null,
       commandExecutions: {},
       commandExecutionOrder: [],
       lastSequence: 0,
@@ -485,6 +636,44 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       };
       const conversations = syncActiveRecord(current, nextFields);
       return { ...nextFields, conversations };
+    });
+  },
+
+  setRunCheckpoints: (checkpoints: AgentProtocol.AgentRunCheckpoint[]) => {
+    set({ runCheckpoints: checkpoints });
+  },
+
+  setWorkspacePolicy: (policy: AgentProtocol.WorkspaceTrustPolicyRecord | null) => {
+    set({ workspacePolicy: policy });
+  },
+
+  resolvePendingApproval: (approvalId: string) => {
+    set((current) => {
+      const nextQueue = current.pendingApprovals.filter((a) => a.approvalId !== approvalId);
+      const nextHead = nextQueue[0] ?? null;
+      return {
+        pendingApprovals: nextQueue,
+        pendingApproval: nextHead,
+      };
+    });
+  },
+
+  upsertCheckpoint: (checkpoint: AgentProtocol.AgentRunCheckpoint) => {
+    set((current) => {
+      const idx = current.runCheckpoints.findIndex(
+        (c) => c.checkpointId === checkpoint.checkpointId
+      );
+      const nextList =
+        idx >= 0
+          ? current.runCheckpoints.map((c, i) => (i === idx ? checkpoint : c))
+          : [checkpoint, ...current.runCheckpoints];
+      const shouldUpdateActive =
+        current.activeCheckpoint?.checkpointId === checkpoint.checkpointId ||
+        current.agentId === checkpoint.agentId;
+      return {
+        runCheckpoints: nextList,
+        ...(shouldUpdateActive ? { activeCheckpoint: checkpoint } : {}),
+      };
     });
   },
 
@@ -570,6 +759,85 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   processEvent: (event) => {
     const currentState = get();
 
+    // Sideband checkpoint updates must never be blocked by or advance AgentSession sequence numbers
+    if (event.type === AgentProtocol.AgentEventType.CheckpointUpdated) {
+      const payload = event.payload as AgentProtocol.CheckpointUpdatedEvent;
+      const cp = payload?.checkpoint;
+      if (!cp) return;
+      const idx = currentState.runCheckpoints.findIndex((c) => c.checkpointId === cp.checkpointId);
+      const existing = idx >= 0 ? currentState.runCheckpoints[idx] : undefined;
+      if (existing && cp.updatedAt < existing.updatedAt) {
+        return;
+      }
+      const nextList =
+        idx >= 0
+          ? currentState.runCheckpoints.map((c, i) => (i === idx ? cp : c))
+          : [cp, ...currentState.runCheckpoints];
+      const matchesActive =
+        !currentState.agentId ||
+        currentState.agentId === cp.agentId ||
+        currentState.agentId === event.agentId ||
+        currentState.orchestrationRun?.runId === cp.checkpointId;
+      set({
+        runCheckpoints: nextList,
+        ...(matchesActive ? { activeCheckpoint: cp } : {}),
+      });
+      return;
+    }
+
+    // Handle delegated child specialist approval events without dropping or overwriting siblings
+    const isDelegatedChild = Boolean(
+      currentState.agentId &&
+        event.agentId &&
+        event.agentId.startsWith(`${currentState.agentId}::`)
+    );
+    if (isDelegatedChild) {
+      if (event.type === AgentProtocol.AgentEventType.ToolApprovalRequested) {
+        const payload = event.payload as AgentProtocol.ToolApprovalRequestedEvent;
+        if (payload.approvalMode !== 'policy_auto') {
+          const entry: PendingApprovalEntry = {
+            approvalId: payload.approvalId,
+            toolCallId: payload.toolCallId,
+            toolName: payload.toolName,
+            arguments: payload.arguments,
+            riskCategory: payload.riskCategory,
+            riskLevel: payload.riskLevel,
+            workspaceTrust: payload.workspaceTrust,
+            executionEnvironment: payload.executionEnvironment,
+            reason: payload.reason,
+            allowedScopes: payload.allowedScopes,
+            resourceSummary: payload.resourceSummary,
+            agentId: event.agentId,
+            subtaskId: event.agentId.split('::')[1],
+          };
+          const exists = currentState.pendingApprovals.some(
+            (a) => a.approvalId === entry.approvalId
+          );
+          const nextQueue = exists
+            ? currentState.pendingApprovals
+            : [...currentState.pendingApprovals, entry];
+          set({
+            pendingApprovals: nextQueue,
+            pendingApproval: nextQueue[0] ?? null,
+          });
+        }
+      } else if (event.type === AgentProtocol.AgentEventType.StateChanged) {
+        const payload = event.payload as AgentProtocol.StateChangedEvent;
+        if (payload.state !== AgentProtocol.AgentState.AwaitingApproval) {
+          const nextQueue = currentState.pendingApprovals.filter(
+            (a) => a.agentId !== event.agentId
+          );
+          if (nextQueue.length !== currentState.pendingApprovals.length) {
+            set({
+              pendingApprovals: nextQueue,
+              pendingApproval: nextQueue[0] ?? null,
+            });
+          }
+        }
+      }
+      return;
+    }
+
     // If this event belongs to a DIFFERENT conversation's agentId, either ignore
     // it (Test E isolation) or update that background conversation record cleanly.
     if (currentState.agentId && currentState.agentId !== event.agentId) {
@@ -601,8 +869,24 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
     const updates = applyEventToSnapshotState(currentState, event);
     if (!updates) return;
 
+    // Keep pendingApprovals queue synchronized with parent approval events
+    let nextPendingApprovals = currentState.pendingApprovals;
+    if (event.type === AgentProtocol.AgentEventType.ToolApprovalRequested && updates.pendingApproval) {
+      const entry = updates.pendingApproval as PendingApprovalEntry;
+      if (!nextPendingApprovals.some((a) => a.approvalId === entry.approvalId)) {
+        nextPendingApprovals = [...nextPendingApprovals, entry];
+      }
+      updates.pendingApproval = nextPendingApprovals[0] ?? null;
+    } else if (
+      event.type === AgentProtocol.AgentEventType.StateChanged &&
+      updates.pendingApproval === null
+    ) {
+      nextPendingApprovals = nextPendingApprovals.filter((a) => a.agentId !== event.agentId);
+      updates.pendingApproval = nextPendingApprovals[0] ?? null;
+    }
+
     const conversations = syncActiveRecord(currentState, updates);
-    set({ ...updates, conversations });
+    set({ ...updates, pendingApprovals: nextPendingApprovals, conversations });
   },
 
   createNewConversation: (workspaceId = null) => {
@@ -619,6 +903,10 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       conversations: [empty, ...persistedConvs.filter((c) => c.id !== empty.id)],
       customTitle: null,
       isPinned: false,
+      forkedFromConversationId: null,
+      forkedFromTitle: null,
+      worktreePath: null,
+      worktreeBranch: null,
       agentId: null,
       workspaceId: workspaceId ?? current.workspaceId,
       state: AgentProtocol.AgentState.Idle,
@@ -628,7 +916,13 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       plan: null,
       displayMessages: [],
       pendingApproval: null,
+      pendingApprovals: [],
       specialistActivities: [],
+      activeCheckpoint: null,
+      stopReason: null,
+      resumable: false,
+      iterationCount: 0,
+      retryingInfo: null,
       commandExecutions: {},
       commandExecutionOrder: [],
       lastSequence: 0,
@@ -647,11 +941,30 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
     const target = savedConvs.find((c) => c.id === conversationId);
     if (!target) return;
 
+    const matchingCp = target.agentId
+      ? current.runCheckpoints.find(
+          (c) => c.agentId === target.agentId || c.checkpointId === target.agentId
+        ) || null
+      : null;
+
+    const clearedConvs = savedConvs.map((c) =>
+      c.id === target.id && c.unread ? { ...c, unread: false } : c
+    );
+    if (target.unread) {
+      persistConversations(clearedConvs);
+    }
+
     set({
       activeConversationId: target.id,
-      conversations: savedConvs,
+      conversations: clearedConvs,
       customTitle: target.customTitle,
       isPinned: target.pinned,
+      forkedFromConversationId: target.forkedFromConversationId ?? null,
+      forkedFromTitle: target.forkedFromTitle ?? null,
+      worktreePath: target.worktreePath ?? null,
+      worktreeBranch: target.worktreeBranch ?? null,
+      compactedSummary: target.compactedSummary ?? null,
+      sideQuestionEntries: [],
       agentId: target.agentId,
       workspaceId: target.workspaceId,
       state: target.state,
@@ -662,6 +975,7 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       displayMessages: target.displayMessages,
       pendingApproval: null,
       specialistActivities: target.specialistActivities,
+      activeCheckpoint: matchingCp,
       commandExecutions: target.commandExecutions,
       commandExecutionOrder: target.commandExecutionOrder,
       lastSequence: target.lastSequence,
@@ -741,6 +1055,197 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
     }
   },
 
+  unarchiveConversation: (conversationId: string) => {
+    const current = get();
+    const nextConvs = current.conversations.map((c) =>
+      c.id === conversationId ? { ...c, archived: false, updatedAt: Date.now() } : c
+    );
+    persistConversations(nextConvs);
+    set({ conversations: nextConvs });
+  },
+
+  forkConversation: (
+    sourceId?: string,
+    options?: {
+      workspaceId?: string | null;
+      worktreePath?: string | null;
+      worktreeBranch?: string | null;
+    }
+  ) => {
+    const current = get();
+    const savedConvs =
+      current.displayMessages.length > 0 ||
+      current.customTitle ||
+      current.isPinned ||
+      current.agentId
+        ? syncActiveRecord(current, {})
+        : current.conversations;
+
+    const targetId = sourceId || current.activeConversationId;
+    const source = savedConvs.find((c) => c.id === targetId);
+    if (!source) return null;
+
+    const now = Date.now();
+    const newId = generateId();
+    const clonedMessages: AgentProtocol.DisplayMessage[] = source.displayMessages.map((m) => ({
+      ...m,
+      id: generateId(),
+    }));
+    const clonedPlan: AgentProtocol.AgentPlan | null = source.plan
+      ? {
+          ...source.plan,
+          steps: source.plan.steps.map((s) => ({ ...s })),
+        }
+      : null;
+
+    const baseTitle = source.customTitle || source.title || 'Conversation';
+    const forkTitle = options?.worktreeBranch
+      ? `${baseTitle} (${options.worktreeBranch})`
+      : `${baseTitle} (Fork)`;
+    const effectiveWorkspace = options?.worktreePath ?? options?.workspaceId ?? source.workspaceId;
+
+    const forkedRecord: AgentConversationRecord = {
+      id: newId,
+      title: forkTitle,
+      customTitle: forkTitle,
+      pinned: false,
+      archived: false,
+      workspaceId: effectiveWorkspace,
+      agentId: null,
+      state: AgentProtocol.AgentState.Idle,
+      statusReason: null,
+      activeToolName: null,
+      lastError: null,
+      plan: clonedPlan,
+      displayMessages: clonedMessages,
+      specialistActivities: [],
+      commandExecutions: {},
+      commandExecutionOrder: [],
+      lastSequence: 0,
+      forkedFromConversationId: source.id,
+      forkedFromTitle: baseTitle,
+      worktreePath: options?.worktreePath ?? null,
+      worktreeBranch: options?.worktreeBranch ?? null,
+      unread: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const nextConvs = [forkedRecord, ...savedConvs];
+    persistConversations(nextConvs);
+    set({
+      activeConversationId: forkedRecord.id,
+      conversations: nextConvs,
+      customTitle: forkedRecord.customTitle,
+      isPinned: false,
+      forkedFromConversationId: forkedRecord.forkedFromConversationId ?? null,
+      forkedFromTitle: forkedRecord.forkedFromTitle ?? null,
+      worktreePath: forkedRecord.worktreePath ?? null,
+      worktreeBranch: forkedRecord.worktreeBranch ?? null,
+      agentId: null,
+      workspaceId: effectiveWorkspace,
+      state: AgentProtocol.AgentState.Idle,
+      statusReason: null,
+      activeToolName: null,
+      lastError: null,
+      plan: clonedPlan,
+      displayMessages: clonedMessages,
+      pendingApproval: null,
+      pendingApprovals: [],
+      specialistActivities: [],
+      activeCheckpoint: null,
+      stopReason: null,
+      resumable: false,
+      iterationCount: 0,
+      retryingInfo: null,
+      commandExecutions: {},
+      commandExecutionOrder: [],
+      lastSequence: 0,
+    });
+    return forkedRecord.id;
+  },
+
+  compactConversation: (conversationId?: string) => {
+    const current = get();
+    const targetId = conversationId || current.activeConversationId;
+    const isTargetActive = targetId === current.activeConversationId;
+    const messages = isTargetActive
+      ? current.displayMessages
+      : current.conversations.find((c) => c.id === targetId)?.displayMessages || [];
+    if (messages.length === 0) return null;
+
+    const plan = isTargetActive
+      ? current.plan
+      : current.conversations.find((c) => c.id === targetId)?.plan || null;
+    const firstUser = messages.find((m) => m.role === 'user');
+    const objective = firstUser?.content?.trim().split('\n')[0]?.slice(0, 240) || 'Active task';
+
+    const decisions = messages
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Agent'}: ${m.content.trim().split('\n')[0].slice(0, 140)}`)
+      .filter((s) => s.length > 8);
+
+    const filesChanged =
+      isTargetActive && current.activeCheckpoint
+        ? current.activeCheckpoint.changes.map((c) => `${c.path} (${c.status})`)
+        : [];
+
+    const outstandingTasks = plan?.steps
+      ? plan.steps
+          .filter((s) => s.status !== 'completed')
+          .map((s) => `[${s.status}] ${s.description}`)
+      : [];
+    if (isTargetActive && current.lastError) {
+      outstandingTasks.push(`Last error/interruption: ${current.lastError.slice(0, 160)}`);
+    }
+
+    const summaryLines = [
+      `Objective: ${objective}`,
+      filesChanged.length > 0 ? `Files changed: ${filesChanged.join(', ')}` : '',
+      outstandingTasks.length > 0 ? `Outstanding: ${outstandingTasks.join('; ')}` : '',
+      `Original turns preserved: ${messages.length} messages.`,
+    ].filter(Boolean);
+
+    const summary: CompactedConversationSummary = {
+      createdAt: Date.now(),
+      originalMessageCount: messages.length,
+      objective,
+      decisions,
+      filesChanged,
+      outstandingTasks,
+      checkpointId: isTargetActive ? current.activeCheckpoint?.checkpointId ?? null : null,
+      forkedFromConversationId: isTargetActive ? current.forkedFromConversationId : null,
+      summaryText: summaryLines.join('\n'),
+    };
+
+    if (isTargetActive) {
+      const nextFields: Partial<AgentStateStore> = { compactedSummary: summary };
+      const conversations = syncActiveRecord(current, nextFields);
+      set({ compactedSummary: summary, conversations });
+    } else {
+      const nextConvs = current.conversations.map((c) =>
+        c.id === targetId ? { ...c, compactedSummary: summary, updatedAt: Date.now() } : c
+      );
+      persistConversations(nextConvs);
+      set({ conversations: nextConvs });
+    }
+    return summary;
+  },
+
+  recordSideQuestion: (question: string, answer: string) => {
+    const q = question.trim();
+    if (!q) return;
+    set((state) => ({
+      sideQuestionEntries: [
+        ...state.sideQuestionEntries,
+        { id: generateId(), question: q, answer, createdAt: Date.now() },
+      ],
+    }));
+  },
+
+  clearSideQuestions: () => set({ sideQuestionEntries: [] }),
+
   deleteConversation: (conversationId: string) => {
     const current = get();
     const nextConvs = current.conversations.filter((c) => c.id !== conversationId);
@@ -784,6 +1289,7 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
           displayMessages: [],
           pendingApproval: null,
           specialistActivities: [],
+          activeCheckpoint: null,
           commandExecutions: {},
           commandExecutionOrder: [],
           lastSequence: 0,
@@ -808,7 +1314,13 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       plan: null,
       displayMessages: [],
       pendingApproval: null,
+      pendingApprovals: [],
       specialistActivities: [],
+      activeCheckpoint: null,
+      stopReason: null,
+      resumable: false,
+      iterationCount: 0,
+      retryingInfo: null,
       commandExecutions: {},
       commandExecutionOrder: [],
       lastSequence: 0,

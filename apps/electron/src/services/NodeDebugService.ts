@@ -7,6 +7,7 @@ import { Channels } from '@ag/protocol';
 import type { IService, IIpcService, IpcHandlerRegistration } from './IService';
 import { ServiceId, ServiceIds } from './ServiceIds';
 import type { IWindowService } from './WindowService';
+import type { ExecutionPolicyService } from './security/ExecutionPolicyService';
 
 export interface DebugVariable {
   name: string;
@@ -55,7 +56,10 @@ export class NodeDebugService implements IService, IIpcService {
   private stopOnEntry = false;
   private ignoreInitialBreak = false;
 
-  constructor(private readonly windowServiceFactory: () => IWindowService) {}
+  constructor(
+    private readonly windowServiceFactory: () => IWindowService,
+    private readonly executionPolicyService?: ExecutionPolicyService
+  ) {}
 
   public async initialize(): Promise<void> {}
   public async start(): Promise<void> {}
@@ -330,6 +334,28 @@ export class NodeDebugService implements IService, IIpcService {
     await this.stopSession();
 
     const wsRoot = path.resolve(payload.workspacePath);
+    if (this.executionPolicyService) {
+      if (this.executionPolicyService.isPolicyStoreCorrupt()) {
+        throw new Error(
+          'Execution policy violation: Stored workspace trust policy is malformed; debug launch blocked.'
+        );
+      }
+      const policy = this.executionPolicyService.getWorkspacePolicy(wsRoot);
+      if (
+        policy.trustState === 'restricted' ||
+        this.executionPolicyService.isPathWithinRestrictedWorkspace(wsRoot)
+      ) {
+        throw new Error(
+          `Execution policy violation: Workspace '${wsRoot}' is in Restricted mode; debug process launch is blocked.`
+        );
+      }
+      if (policy.isolationMode === 'docker_isolated') {
+        throw new Error(
+          `ISOLATION_POLICY_VIOLATION: Local Node debugging is unsupported in Docker-isolated workspaces ('${wsRoot}') because Node inspector runs directly on the host. Switch the workspace to 'Local Host (Unsandboxed)' to debug locally.`
+        );
+      }
+    }
+
     const entryResolved = path.isAbsolute(payload.entryFile)
       ? path.resolve(payload.entryFile)
       : path.resolve(wsRoot, payload.entryFile);
@@ -339,6 +365,11 @@ export class NodeDebugService implements IService, IIpcService {
     }
     if (!fs.existsSync(entryResolved)) {
       throw new Error(`Debug entry file not found: ${entryResolved}`);
+    }
+    const realRoot = fs.realpathSync(wsRoot);
+    const realEntry = fs.realpathSync(entryResolved);
+    if (realEntry !== realRoot && !realEntry.startsWith(realRoot + path.sep)) {
+      throw new Error('Debug entry file resolves outside the active workspace via symlink.');
     }
 
     this.sessionId = randomUUID();

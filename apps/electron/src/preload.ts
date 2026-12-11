@@ -154,6 +154,72 @@ contextBridge.exposeInMainWorld('agApi', {
       };
       return ipcRenderer.invoke(Channels.Workspace.SearchRequest, envelope);
     },
+    runTypeScriptDiagnostics: async (workspaceId: string) => {
+      const envelope: RequestEnvelope<{ workspaceId: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId },
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Workspace.RunTypeScriptDiagnosticsRequest,
+        envelope
+      );
+      return unwrapIpcResponse<any>(response);
+    },
+    tsDefinition: async (
+      workspaceId: string,
+      filePath: string,
+      line: number,
+      column: number,
+      bufferOverrides?: Record<string, string>
+    ) => {
+      const response = await ipcRenderer.invoke(Channels.Workspace.TsDefinitionRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, filePath, line, column, bufferOverrides },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    tsReferences: async (
+      workspaceId: string,
+      filePath: string,
+      line: number,
+      column: number,
+      bufferOverrides?: Record<string, string>
+    ) => {
+      const response = await ipcRenderer.invoke(Channels.Workspace.TsReferencesRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, filePath, line, column, bufferOverrides },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    tsRenamePreview: async (
+      workspaceId: string,
+      filePath: string,
+      line: number,
+      column: number,
+      newName: string,
+      bufferOverrides?: Record<string, string>
+    ) => {
+      const response = await ipcRenderer.invoke(Channels.Workspace.TsRenamePreviewRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, filePath, line, column, newName, bufferOverrides },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    tsRenameApply: async (
+      workspaceId: string,
+      edits: Array<{ filePath: string; start: number; length: number; oldText: string; newText: string }>
+    ) => {
+      const response = await ipcRenderer.invoke(Channels.Workspace.TsRenameApplyRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, edits },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
     open: (path: string) => {
       const envelope: RequestEnvelope<string> = {
         version: ProtocolVersion.V1,
@@ -399,11 +465,17 @@ contextBridge.exposeInMainWorld('agApi', {
       const response = await ipcRenderer.invoke(Channels.Agent.SnapshotRequest, envelope);
       return unwrapIpcResponse<any>(response);
     },
-    approveTool: (agentId: string, approvalId: string, toolCallId: string, approved: boolean) => {
+    approveTool: (
+      agentId: string,
+      approvalId: string,
+      toolCallId: string,
+      approved: boolean,
+      scope?: string
+    ) => {
       const envelope: RequestEnvelope<any> = {
         version: ProtocolVersion.V1,
         requestId: crypto.randomUUID(),
-        payload: { agentId, approvalId, toolCallId, approved },
+        payload: { agentId, approvalId, toolCallId, approved, scope },
       };
       return ipcRenderer.invoke(Channels.Agent.ApproveToolRequest, envelope);
     },
@@ -616,6 +688,186 @@ contextBridge.exposeInMainWorld('agApi', {
       };
       const response = await ipcRenderer.invoke(Channels.Agent.CancelOrchestrationRequest, envelope);
       return unwrapIpcResponse<{ cancelled: boolean }>(response);
+    },
+    retryOrchestrationSubtask: async (payload: {
+      runId: string;
+      subtaskId: string;
+      workspaceId?: string;
+      accessToken?: string;
+      orgId?: string;
+      providerType?: string;
+      providerConfig?: any;
+    }) => {
+      const envelope: RequestEnvelope<typeof payload> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Agent.RetryOrchestrationSubtaskRequest,
+        envelope
+      );
+      return unwrapIpcResponse<{ agentId: string; runId: string; subtaskId: string }>(response);
+    },
+    listRunCheckpoints: async (workspaceId?: string) => {
+      const envelope: RequestEnvelope<{ workspaceId?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId },
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.ListRunCheckpointsRequest, envelope);
+      return unwrapIpcResponse<any[]>(response);
+    },
+    getRunCheckpoint: async (checkpointId: string) => {
+      const envelope: RequestEnvelope<{ checkpointId: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { checkpointId },
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.GetRunCheckpointRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    revertCheckpoint: async (payload: { checkpointId: string; workspaceId: string; filePath?: string }) => {
+      const envelope: RequestEnvelope<{ checkpointId: string; workspaceId: string; filePath?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.RevertCheckpointRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    acceptCheckpoint: async (payload: { checkpointId: string; workspaceId: string; filePath?: string }) => {
+      const envelope: RequestEnvelope<{ checkpointId: string; workspaceId: string; filePath?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.AcceptCheckpointRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    getWorkspacePolicy: async (workspaceId: string, sessionId?: string) => {
+      const envelope: RequestEnvelope<{ workspaceId: string; sessionId?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, sessionId },
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.GetWorkspacePolicyRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    setWorkspaceTrust: async (workspaceId: string, trustState: 'untrusted' | 'trusted' | 'restricted') => {
+      const envelope: RequestEnvelope<{
+        workspaceId: string;
+        trustState: 'untrusted' | 'trusted' | 'restricted';
+      }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, trustState },
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.SetWorkspaceTrustRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    setWorkspaceIsolationMode: async (
+      workspaceId: string,
+      isolationMode: 'local_host_unsandboxed' | 'docker_isolated'
+    ) => {
+      const envelope: RequestEnvelope<{
+        workspaceId: string;
+        isolationMode: 'local_host_unsandboxed' | 'docker_isolated';
+      }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId, isolationMode },
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Agent.SetWorkspaceIsolationModeRequest,
+        envelope
+      );
+      return unwrapIpcResponse<any>(response);
+    },
+    setToolPermission: async (payload: {
+      workspaceId: string;
+      category: string;
+      rule: string;
+      sessionId?: string;
+    }) => {
+      const envelope: RequestEnvelope<typeof payload> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.SetToolPermissionRequest, envelope);
+      return unwrapIpcResponse<any>(response);
+    },
+    revokeWorkspacePermissions: async (payload: {
+      workspaceId: string;
+      revokeTrust?: boolean;
+      sessionId?: string;
+    }) => {
+      const envelope: RequestEnvelope<typeof payload> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Agent.RevokeWorkspacePermissionsRequest,
+        envelope
+      );
+      return unwrapIpcResponse<any>(response);
+    },
+    listExecutionAudit: async (query?: {
+      workspaceId?: string;
+      agentId?: string;
+      sessionId?: string;
+      toolName?: string;
+      decision?: string;
+      outcome?: string;
+      limit?: number;
+    }) => {
+      const envelope: RequestEnvelope<typeof query> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: query,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.ListExecutionAuditRequest, envelope);
+      return unwrapIpcResponse<any[]>(response);
+    },
+    listRecoverableTasks: async (workspaceId?: string) => {
+      const envelope: RequestEnvelope<{ workspaceId?: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspaceId },
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Agent.ListRecoverableTasksRequest,
+        envelope
+      );
+      return unwrapIpcResponse<any[]>(response);
+    },
+    resumeTask: async (payload: {
+      taskId: string;
+      accessToken?: string;
+      orgId?: string;
+      maxIterations?: number;
+    }) => {
+      const envelope: RequestEnvelope<typeof payload> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      };
+      const response = await ipcRenderer.invoke(Channels.Agent.ResumeTaskRequest, envelope);
+      return unwrapIpcResponse<{ agentId: string; taskId: string }>(response);
+    },
+    dismissRecoverableTask: async (taskId: string) => {
+      const envelope: RequestEnvelope<{ taskId: string }> = {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { taskId },
+      };
+      const response = await ipcRenderer.invoke(
+        Channels.Agent.DismissRecoverableTaskRequest,
+        envelope
+      );
+      return unwrapIpcResponse<{ dismissed: boolean }>(response);
     },
     subscribe: (callback: (event: any) => void) => {
       const handler = (_event: any, payload: any) => {
@@ -921,6 +1173,30 @@ contextBridge.exposeInMainWorld('agApi', {
       });
       return unwrapIpcResponse<any>(response);
     },
+    listWorktrees: async (workspacePath: string) => {
+      const response = await ipcRenderer.invoke(Channels.Git.WorktreeListRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    addWorktree: async (workspacePath: string, branchName?: string, targetDir?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Git.WorktreeAddRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath, branchName, targetDir },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    removeWorktree: async (workspacePath: string, worktreePath: string, force = false) => {
+      const response = await ipcRenderer.invoke(Channels.Git.WorktreeRemoveRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath, worktreePath, force },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
   },
   tasks: {
     discover: async (workspacePath: string) => {
@@ -989,6 +1265,106 @@ contextBridge.exposeInMainWorld('agApi', {
         version: ProtocolVersion.V1,
         requestId: crypto.randomUUID(),
         payload: { id },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    activate: async (id: string, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.ActivateRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    deactivate: async (id: string) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.DeactivateRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    executeCommand: async (id: string, command: string, args?: unknown[]) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.ExecuteCommandRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, command, args },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    getHostStatus: async () => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.GetHostStatusRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: undefined,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    setNetworkPermission: async (id: string, approved: boolean, allowedDomains?: string[]) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.SetNetworkPermissionRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, approved, allowedDomains },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    getAuditLog: async (limit?: number) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.GetAuditLogRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { limit },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+  },
+  skills: {
+    list: async (workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.ListRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    setEnabled: async (id: string, enabled: boolean, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.SetEnabledRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, enabled, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    getActiveContext: async (workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.GetActiveContextRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+  },
+  hooks: {
+    list: async (workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.ListRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    setEnabled: async (id: string, enabled: boolean, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.SetEnabledRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, enabled, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    getAuditLog: async (limit?: number) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.GetAuditLogRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { limit },
       });
       return unwrapIpcResponse<any>(response);
     },

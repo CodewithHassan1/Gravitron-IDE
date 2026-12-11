@@ -4,6 +4,13 @@ import { requireAgentDelegation } from '@ag/auth';
 import { importSPKI, KeyLike } from 'jose';
 
 export { AgentRuntime } from './AgentRuntime';
+export {
+  classifyProviderError,
+  computeBackoffDelayMs,
+  parseRetryAfterMs,
+  cancellableDelay,
+} from './ProviderRecovery';
+export type { ProviderFailureCategory, ClassifiedProviderError } from './ProviderRecovery';
 export { verifyDelegationWithPublicKey, isDelegationContext } from './DelegationContext';
 export type { DelegationContext } from './DelegationContext';
 export { AgentRouterClient } from './mcp/AgentRouterClient';

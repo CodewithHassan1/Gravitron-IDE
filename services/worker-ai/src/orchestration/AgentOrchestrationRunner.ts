@@ -34,6 +34,25 @@ export interface OrchestrationSessionContext {
   emitEvent: (event: AgentProtocol.AgentEventEnvelope) => void;
 }
 
+const READ_ONLY_ROLES = new Set<AgentProtocol.SpecialistRole>([
+  'architect',
+  'researcher',
+  'reviewer',
+  'security',
+]);
+
+function buildRoleScopedToolRegistry(
+  baseRegistry: ToolRegistry,
+  role: AgentProtocol.SpecialistRole
+): ToolRegistry {
+  if (READ_ONLY_ROLES.has(role)) {
+    return baseRegistry.createFiltered((tool) => tool.definition.riskLevel === 'read');
+  }
+  // Mutating/testing roles (developer, tester, debugger) retain workspace tools
+  // but still pass through ExecutionPolicyService, workspace trust, and approvals.
+  return baseRegistry.createFiltered((tool) => tool.definition.riskLevel !== 'destructive');
+}
+
 const ROLE_INSTRUCTIONS: Record<AgentProtocol.SpecialistRole, string> = {
   orchestrator: 'Coordinate work, synthesize results, and ensure all requirements are met.',
   architect: 'Design module boundaries, interfaces, and implementation plan. Do not make unrelated edits.',
@@ -147,6 +166,11 @@ export function createWorkspaceOrchestrator(params: {
         },
       });
 
+      const scopedToolRegistry = buildRoleScopedToolRegistry(
+        sessionCtx.toolRegistry,
+        routing.selectedRole
+      );
+
       const childSession = new AgentSession(
         childAgentId,
         run.workspaceId,
@@ -156,7 +180,7 @@ export function createWorkspaceOrchestrator(params: {
           // Forward tool approvals and command updates with childAgentId so UI/IPC can approve them
           sessionCtx.emitEvent(childEvent);
         },
-        sessionCtx.toolRegistry,
+        scopedToolRegistry,
         sessionCtx.capabilityBridge,
         {
           ...sessionCtx.sessionOptions,
@@ -191,6 +215,18 @@ export function createWorkspaceOrchestrator(params: {
           `Subtask ${subtask.id} finished in state ${snapshot.state}`;
 
         const succeeded = snapshot.state === AgentProtocol.AgentState.Completed;
+        const artifactsModified = Array.from(
+          new Set(
+            snapshot.displayMessages
+              .flatMap((m) => m.toolCalls || [])
+              .filter((tc) => tc.name === 'write_file' || tc.name === 'edit_file')
+              .map((tc) => {
+                const args = (tc.arguments as Record<string, any>) || {};
+                return String(args.path || args.filePath || '').trim();
+              })
+              .filter(Boolean)
+          )
+        );
 
         sessionCtx.emitEvent({
           eventId: randomUUID(),
@@ -210,10 +246,37 @@ export function createWorkspaceOrchestrator(params: {
           },
         });
 
+        const completedToolCalls = snapshot.completedToolCalls || [];
+        const hasPolicyDenial = completedToolCalls.some(
+          (tc) => tc.outcome === 'denied' || tc.outcome === 'blocked_policy'
+        );
+        const verified =
+          succeeded &&
+          (lastContent.length > 0 || artifactsModified.length > 0 || completedToolCalls.length > 0);
+        const failureError = succeeded
+          ? undefined
+          : snapshot.stopReason === 'provider_failure'
+            ? `Specialist provider error (${snapshot.state})`
+            : hasPolicyDenial
+              ? `Specialist blocked by execution policy (${snapshot.state})`
+              : `Specialist ended in state ${snapshot.state}`;
+
         return {
           success: succeeded,
           summary: lastContent,
-          error: succeeded ? undefined : `Specialist ended in state ${snapshot.state}`,
+          artifactsModified: artifactsModified.length > 0 ? artifactsModified : undefined,
+          plan: snapshot.plan,
+          completedToolCalls,
+          verified,
+          retryable: succeeded
+            ? undefined
+            : !hasPolicyDenial && snapshot.stopReason !== 'fatal_error',
+          failureCategory: succeeded
+            ? undefined
+            : hasPolicyDenial
+              ? 'policy_denied'
+              : snapshot.stopReason || 'subtask_failed',
+          error: failureError,
         };
       } finally {
         signal.removeEventListener('abort', onAbort);

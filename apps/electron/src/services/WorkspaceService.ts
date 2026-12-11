@@ -1,5 +1,6 @@
 import { IWorkspaceService } from './IWorkspaceService';
 import { ServiceId, ServiceIds } from './ServiceIds';
+import { TypeScriptDiagnosticsService } from './TypeScriptDiagnosticsService';
 import * as fs from 'fs';
 import * as pathModule from 'path';
 
@@ -18,6 +19,7 @@ export class WorkspaceService implements IWorkspaceService {
   public readonly dependencies: readonly ServiceId[] = [];
   private workspaces = new Map<string, ActiveWorkspace>();
   private closedListeners: Set<(workspaceId: string) => void> = new Set();
+  private readonly tsDiagnosticsService = new TypeScriptDiagnosticsService();
 
   constructor(
     private fileWatcherService?: any,
@@ -108,20 +110,39 @@ export class WorkspaceService implements IWorkspaceService {
       }
     }
 
-    const normalizedWorkspacePath = pathMod.normalize(workspace.path);
-    const physicalPath = pathMod.join(
+    const fsMod = await import('fs');
+    const normalizedWorkspacePath = pathMod.resolve(workspace.path);
+    const cleanedVirtual = normalizedVirtualPath.replace(/^[/\\]+/, '');
+    const physicalPath = pathMod.resolve(
       normalizedWorkspacePath,
-      normalizedVirtualPath === '/' ? '' : normalizedVirtualPath
+      normalizedVirtualPath === '/' ? '' : cleanedVirtual
     );
 
-    if (!physicalPath.startsWith(normalizedWorkspacePath)) {
-      console.log(
-        '[FORENSIC:MAIN:SECURE_PATH] physicalPath:',
-        physicalPath,
-        'normalizedWorkspacePath:',
-        normalizedWorkspacePath
-      );
+    const rel = pathMod.relative(normalizedWorkspacePath, physicalPath);
+    if (rel.startsWith('..') || pathMod.isAbsolute(rel)) {
       throw new Error(`Path traversal violation: ${virtualPath}`);
+    }
+
+    // Verify symlink resolution on target or nearest existing ancestor
+    try {
+      const realRoot = fsMod.realpathSync(normalizedWorkspacePath);
+      let probe = physicalPath;
+      while (!fsMod.existsSync(probe)) {
+        const parent = pathMod.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+      if (fsMod.existsSync(probe)) {
+        const realProbe = fsMod.realpathSync(probe);
+        const realRel = pathMod.relative(realRoot, realProbe);
+        if (realRel.startsWith('..') || pathMod.isAbsolute(realRel)) {
+          throw new Error(`Path traversal violation: ${virtualPath}`);
+        }
+      }
+    } catch (err: any) {
+      if (err?.message?.includes('Path traversal violation')) {
+        throw err;
+      }
     }
     return physicalPath;
   }
@@ -592,6 +613,83 @@ export class WorkspaceService implements IWorkspaceService {
             console.error(`[WorkspaceService] Failed to copy file ${path} to ${newPath}`, e);
             throw e;
           }
+        },
+      },
+      {
+        channel: Channels.Workspace.RunTypeScriptDiagnosticsRequest,
+        handler: async ({ workspaceId }: { workspaceId: string }) => {
+          const info = await this.workspaceInfo(workspaceId);
+          const targetPath = info?.path || workspaceId;
+          return this.tsDiagnosticsService.analyzeWorkspace(targetPath);
+        },
+      },
+      {
+        channel: Channels.Workspace.TsDefinitionRequest,
+        handler: async (p: {
+          workspaceId: string;
+          filePath: string;
+          line: number;
+          column: number;
+          bufferOverrides?: Record<string, string>;
+        }) => {
+          const info = await this.workspaceInfo(p.workspaceId);
+          return this.tsDiagnosticsService.findDefinition(
+            info?.path || p.workspaceId,
+            p.filePath,
+            p.line,
+            p.column,
+            p.bufferOverrides
+          );
+        },
+      },
+      {
+        channel: Channels.Workspace.TsReferencesRequest,
+        handler: async (p: {
+          workspaceId: string;
+          filePath: string;
+          line: number;
+          column: number;
+          bufferOverrides?: Record<string, string>;
+        }) => {
+          const info = await this.workspaceInfo(p.workspaceId);
+          return this.tsDiagnosticsService.findReferences(
+            info?.path || p.workspaceId,
+            p.filePath,
+            p.line,
+            p.column,
+            p.bufferOverrides
+          );
+        },
+      },
+      {
+        channel: Channels.Workspace.TsRenamePreviewRequest,
+        handler: async (p: {
+          workspaceId: string;
+          filePath: string;
+          line: number;
+          column: number;
+          newName: string;
+          bufferOverrides?: Record<string, string>;
+        }) => {
+          const info = await this.workspaceInfo(p.workspaceId);
+          return this.tsDiagnosticsService.previewRenameSymbol(
+            info?.path || p.workspaceId,
+            p.filePath,
+            p.line,
+            p.column,
+            p.newName,
+            p.bufferOverrides
+          );
+        },
+      },
+      {
+        channel: Channels.Workspace.TsRenameApplyRequest,
+        handler: async (p: {
+          workspaceId: string;
+          edits: Array<{ filePath: string; start: number; length: number; oldText: string; newText: string }>;
+        }) => {
+          const info = await this.workspaceInfo(p.workspaceId);
+          return this.tsDiagnosticsService.applyRenameSymbol(info?.path || p.workspaceId, p.edits || []);
         },
       },
     ];
