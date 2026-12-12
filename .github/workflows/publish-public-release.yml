@@ -1,0 +1,73 @@
+name: Publish Windows release to public distribution repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_version:
+        description: Type 1.0.1 to authorize building this release candidate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-windows:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_version == '1.0.1'
+    runs-on: windows-latest
+    environment: distribution-release
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 9.1.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Set up Go for the Windows extension sandbox launcher
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/extension-launcher/go.mod
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build application packages
+        run: pnpm turbo run build
+
+      - name: Build Windows isolation launcher
+        run: pnpm --filter @ag/electron run build:launcher
+
+      - name: Verify release target is available and version is unused
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: |
+          $app = Get-Content apps/electron/package.json -Raw | ConvertFrom-Json
+          if ($app.version -ne '1.0.1') { throw "Expected release version 1.0.1, found $($app.version)" }
+          if ($app.build.publish[0].owner -ne 'CodewithHassan1' -or $app.build.publish[0].repo -ne 'Gravitron-IDE-Releases') { throw 'Unexpected release repository configuration.' }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $repo = Invoke-WebRequest -Uri 'https://api.github.com/repos/CodewithHassan1/Gravitron-IDE-Releases' -Headers $headers
+          if ($repo.StatusCode -ne 200) { throw 'The public distribution repository is unavailable.' }
+          foreach ($tag in @('v1.0.1', '1.0.1')) {
+            try {
+              Invoke-WebRequest -Uri "https://api.github.com/repos/CodewithHassan1/Gravitron-IDE-Releases/releases/tags/$tag" -Headers $headers | Out-Null
+              throw "Release tag $tag already exists; refusing to overwrite it."
+            } catch {
+              if ($_.Exception.Message -like 'Release tag * already exists*') { throw }
+              if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw 'Could not safely confirm the release tag is unused.' }
+            }
+          }
+
+      - name: Publish installer and electron-updater metadata
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        run: pnpm --filter @ag/electron exec electron-builder build --win --publish always
+

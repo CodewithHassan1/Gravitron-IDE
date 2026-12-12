@@ -1,6 +1,6 @@
 {
   "name": "@ag/electron",
-  "version": "1.1.0",
+  "version": "1.0.1",
   "description": "Gravitron IDE Electron Main Process",
   "main": "dist/main/main.js",
   "scripts": {
@@ -12,7 +12,7 @@
     "test": "vitest run",
     "build:launcher": "cd ../../services/extension-launcher && go build -trimpath -ldflags=\"-s -w\" -o ../../apps/electron/resources/extension-sandbox/gravitron-ext-sandbox.exe .",
     "verify:launcher": "node -e \"const fs=require('fs');const p='resources/extension-sandbox/gravitron-ext-sandbox.exe';if(!fs.existsSync(p)){console.error('launcher missing: '+p);process.exit(1);}console.log('launcher present: '+p);\"",
-    "package": "npm run build:launcher && npm run verify:launcher && electron-builder build --win"
+    "package": "npm run build:launcher && npm run verify:launcher && electron-builder build --win --publish never"
   },
   "dependencies": {
     "@ag/ai-providers": "workspace:^",
@@ -50,6 +50,7 @@
       "!**/*.env*",
       "!**/.turbo/**",
       "!**/*.tsbuildinfo",
+      "!**/*.map",
       "!**/*.test.*",
       "!**/__tests__/**",
       "!**/.eslintrc*",
@@ -80,13 +81,14 @@
       {
         "provider": "github",
         "owner": "CodewithHassan1",
-        "repo": "Gravitron-IDE",
+        "repo": "Gravitron-IDE-Releases",
         "releaseType": "release"
       }
     ],
     "win": {
       "target": "nsis",
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "artifactName": "Gravitron-IDE-Setup-${version}.${ext}"
     },
     "protocols": [
       {

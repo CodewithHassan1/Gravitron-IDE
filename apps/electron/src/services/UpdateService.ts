@@ -53,6 +53,12 @@ export function isTrustedUpdateUrl(urlStr: string): boolean {
   }
 }
 
+/** Development feeds are an opt-in test hook. Packaged clients always use the
+ * GitHub release provider embedded by electron-builder and its SHA-512 checks. */
+export function resolveCustomUpdateFeed(isPackaged: boolean, rawFeed: string | undefined): string {
+  return isPackaged ? '' : (rawFeed || '').trim();
+}
+
 export type UpdateErrorClassification =
   | 'no_published_releases'
   | 'network_error'
@@ -138,7 +144,6 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
   private startupTimer: NodeJS.Timeout | null = null;
   private periodicTimer: NodeJS.Timeout | null = null;
   private activeAbortController: AbortController | null = null;
-  private usingCustomFeed = false;
 
   constructor(
     private windowService: WindowService,
@@ -210,12 +215,11 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
     autoUpdater.allowDowngrade = false;
     autoUpdater.allowPrerelease = this.preferences.channel === 'beta';
 
-    const customFeed = (process.env.GRAVITRON_UPDATE_FEED_URL || '').trim();
+    const customFeed = resolveCustomUpdateFeed(app.isPackaged, process.env.GRAVITRON_UPDATE_FEED_URL);
     if (customFeed) {
       if (!isTrustedUpdateUrl(customFeed)) {
         console.warn('[UpdateService] Rejected insecure GRAVITRON_UPDATE_FEED_URL (HTTPS required).');
       } else {
-        this.usingCustomFeed = true;
         autoUpdater.setFeedURL({
           provider: 'generic',
           url: customFeed,
@@ -357,7 +361,7 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
   }
 
   public async start(): Promise<void> {
-    if (this.preferences.autoCheckEnabled && (app.isPackaged || process.env.GRAVITRON_UPDATE_FEED_URL)) {
+    if (this.preferences.autoCheckEnabled && (app.isPackaged || resolveCustomUpdateFeed(false, process.env.GRAVITRON_UPDATE_FEED_URL))) {
       this.startupTimer = setTimeout(() => {
         void this.checkForUpdates(false);
       }, 8_000);
@@ -393,7 +397,7 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
       return this.getState();
     }
 
-    const customFeed = (process.env.GRAVITRON_UPDATE_FEED_URL || '').trim();
+    const customFeed = resolveCustomUpdateFeed(app.isPackaged, process.env.GRAVITRON_UPDATE_FEED_URL);
     if (!app.isPackaged && !customFeed) {
       this.updateState({
         status: 'not_available',
@@ -512,7 +516,7 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
       return this.getState();
     }
 
-    const customFeed = (process.env.GRAVITRON_UPDATE_FEED_URL || '').trim();
+    const customFeed = resolveCustomUpdateFeed(app.isPackaged, process.env.GRAVITRON_UPDATE_FEED_URL);
     if (customFeed) {
       return await this.downloadAndVerifyFromCustomFeed(this.state.availableRelease);
     }
@@ -787,7 +791,7 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
 
     this.updateState({ status: 'installing' });
 
-    if (this.state.downloadedFilePath && process.env.GRAVITRON_UPDATE_FEED_URL) {
+    if (this.state.downloadedFilePath && resolveCustomUpdateFeed(app.isPackaged, process.env.GRAVITRON_UPDATE_FEED_URL)) {
       const installerPath = this.state.downloadedFilePath;
       if (!fs.existsSync(installerPath)) {
         this.updateState({ status: 'error', error: 'Downloaded installer file is missing.' });

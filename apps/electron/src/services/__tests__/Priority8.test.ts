@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { classifyUpdateError } from '../UpdateService';
+import { classifyUpdateError, resolveCustomUpdateFeed } from '../UpdateService';
 import { SkillsService, BUILTIN_SKILLS } from '../SkillsService';
 import { AgentHooksService, BUILTIN_HOOK_TEMPLATES } from '../security/AgentHooksService';
 import { ExecutionPolicyService } from '../security/ExecutionPolicyService';
@@ -16,6 +16,12 @@ describe('Priority 8 — Update Status, Zero-Config Skills & Hooks', () => {
 
   afterEach(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('uses custom update feeds only in development, never in packaged clients', () => {
+    expect(resolveCustomUpdateFeed(true, 'https://old-private-feed.example/releases')).toBe('');
+    expect(resolveCustomUpdateFeed(false, ' https://localhost/releases/ ')).toBe('https://localhost/releases/');
+    expect(resolveCustomUpdateFeed(false, undefined)).toBe('');
   });
 
   it('Phase 11 / 8A: classifyUpdateError strictly distinguishes no-published-release from up-to-date and real errors', () => {
