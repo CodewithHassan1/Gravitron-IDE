@@ -30,6 +30,15 @@ export interface SideQuestionEntry {
   createdAt: number;
 }
 
+export interface QueuedMessageRecord {
+  id: string;
+  conversationId: string;
+  content: string;
+  status: 'queued' | 'sending' | 'sent' | 'failed';
+  createdAt: number;
+  error?: string;
+}
+
 export interface AgentConversationRecord {
   id: string;
   title: string;
@@ -53,6 +62,7 @@ export interface AgentConversationRecord {
   worktreePath?: string | null;
   worktreeBranch?: string | null;
   compactedSummary?: CompactedConversationSummary | null;
+  queuedMessages?: QueuedMessageRecord[];
   unread?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -163,6 +173,7 @@ interface AgentStateStore {
   worktreeBranch: string | null;
   compactedSummary: CompactedConversationSummary | null;
   sideQuestionEntries: SideQuestionEntry[];
+  queuedMessages: QueuedMessageRecord[];
   agentId: string | null;
   workspaceId: string | null;
   state: AgentProtocol.AgentState;
@@ -218,6 +229,17 @@ interface AgentStateStore {
   compactConversation: (conversationId?: string) => CompactedConversationSummary | null;
   recordSideQuestion: (question: string, answer: string) => void;
   clearSideQuestions: () => void;
+  enqueueMessage: (content: string, conversationId?: string) => QueuedMessageRecord | null;
+  editQueuedMessage: (messageId: string, nextContent: string) => void;
+  removeQueuedMessage: (messageId: string) => void;
+  moveQueuedMessage: (messageId: string, direction: 'up' | 'down') => void;
+  clearMessageQueue: (conversationId?: string) => void;
+  claimNextQueuedMessage: (conversationId?: string, combineAll?: boolean) => QueuedMessageRecord | null;
+  markQueuedMessageStatus: (
+    messageId: string,
+    status: 'queued' | 'sending' | 'sent' | 'failed',
+    error?: string
+  ) => void;
   deleteConversation: (conversationId: string) => void;
   hydrateConversations: () => void;
   clear: () => void;
@@ -255,6 +277,7 @@ function syncActiveRecord(
     worktreePath: merged.worktreePath ?? null,
     worktreeBranch: merged.worktreeBranch ?? null,
     compactedSummary: merged.compactedSummary ?? null,
+    queuedMessages: merged.queuedMessages ?? [],
     unread: false,
     createdAt: current.conversations.find((c) => c.id === activeId)?.createdAt ?? now,
     updatedAt: now,
@@ -561,6 +584,7 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   worktreeBranch: null,
   compactedSummary: null,
   sideQuestionEntries: [],
+  queuedMessages: [],
   agentId: null,
   workspaceId: null,
   state: AgentProtocol.AgentState.Idle,
@@ -590,7 +614,15 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   lastSequence: 0,
 
   hydrateConversations: () => {
-    const persisted = loadPersistedConversations();
+    const persisted = loadPersistedConversations().map((c) => ({
+      ...c,
+      // Reset any in-flight 'sending' items from an interrupted session back to 'queued'
+      queuedMessages: Array.isArray(c.queuedMessages)
+        ? c.queuedMessages.map((q) =>
+            q.status === 'sending' ? { ...q, status: 'queued' as const } : q
+          )
+        : [],
+    }));
     if (persisted.length === 0) return;
     set((current) => {
       const existingIds = new Set(current.conversations.map((c) => c.id));
@@ -598,6 +630,25 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
         ...current.conversations,
         ...persisted.filter((c) => !existingIds.has(c.id)),
       ];
+      const isFreshBlank =
+        current.displayMessages.length === 0 &&
+        current.queuedMessages.length === 0 &&
+        current.state === AgentProtocol.AgentState.Idle;
+      const pendingConv = isFreshBlank
+        ? persisted.find((c) =>
+            (c.queuedMessages || []).some((q) => q.status === 'queued' || q.status === 'failed')
+          )
+        : undefined;
+      if (pendingConv) {
+        return {
+          conversations: merged,
+          activeConversationId: pendingConv.id,
+          workspaceId: pendingConv.workspaceId || current.workspaceId,
+          customTitle: pendingConv.customTitle || null,
+          displayMessages: pendingConv.displayMessages || [],
+          queuedMessages: pendingConv.queuedMessages || [],
+        };
+      }
       return { conversations: merged };
     });
   },
@@ -965,6 +1016,7 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
       worktreeBranch: target.worktreeBranch ?? null,
       compactedSummary: target.compactedSummary ?? null,
       sideQuestionEntries: [],
+      queuedMessages: Array.isArray(target.queuedMessages) ? target.queuedMessages : [],
       agentId: target.agentId,
       workspaceId: target.workspaceId,
       state: target.state,
@@ -1245,6 +1297,123 @@ export const useAgentStore = create<AgentStateStore>((set, get) => ({
   },
 
   clearSideQuestions: () => set({ sideQuestionEntries: [] }),
+
+  enqueueMessage: (content: string, conversationId?: string) => {
+    const trimmed = content.trim();
+    if (!trimmed) return null;
+    const current = get();
+    const targetId = conversationId || current.activeConversationId;
+    const entry: QueuedMessageRecord = {
+      id: generateId(),
+      conversationId: targetId,
+      content: trimmed,
+      status: 'queued',
+      createdAt: Date.now(),
+    };
+    if (targetId === current.activeConversationId) {
+      const nextQueue = [...current.queuedMessages, entry];
+      const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+      set({ queuedMessages: nextQueue, conversations });
+    } else {
+      const nextConvs = current.conversations.map((c) =>
+        c.id === targetId
+          ? { ...c, queuedMessages: [...(c.queuedMessages || []), entry], updatedAt: Date.now() }
+          : c
+      );
+      persistConversations(nextConvs);
+      set({ conversations: nextConvs });
+    }
+    return entry;
+  },
+
+  editQueuedMessage: (messageId: string, nextContent: string) => {
+    const trimmed = nextContent.trim();
+    if (!trimmed) return;
+    const current = get();
+    const nextQueue = current.queuedMessages.map((m) =>
+      m.id === messageId && m.status === 'queued' ? { ...m, content: trimmed } : m
+    );
+    const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+    set({ queuedMessages: nextQueue, conversations });
+  },
+
+  removeQueuedMessage: (messageId: string) => {
+    const current = get();
+    const nextQueue = current.queuedMessages.filter((m) => m.id !== messageId);
+    const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+    set({ queuedMessages: nextQueue, conversations });
+  },
+
+  moveQueuedMessage: (messageId: string, direction: 'up' | 'down') => {
+    const current = get();
+    const idx = current.queuedMessages.findIndex((m) => m.id === messageId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= current.queuedMessages.length) return;
+    const nextQueue = [...current.queuedMessages];
+    const [item] = nextQueue.splice(idx, 1);
+    nextQueue.splice(targetIdx, 0, item);
+    const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+    set({ queuedMessages: nextQueue, conversations });
+  },
+
+  clearMessageQueue: (conversationId?: string) => {
+    const current = get();
+    const targetId = conversationId || current.activeConversationId;
+    if (targetId === current.activeConversationId) {
+      const remaining = current.queuedMessages.filter((m) => m.status === 'sending');
+      const conversations = syncActiveRecord(current, { queuedMessages: remaining });
+      set({ queuedMessages: remaining, conversations });
+    }
+  },
+
+  claimNextQueuedMessage: (conversationId?: string, combineAll = false) => {
+    const current = get();
+    const targetId = conversationId || current.activeConversationId;
+    if (targetId !== current.activeConversationId) return null;
+    // Prevent duplicate concurrent dispatch if one is already sending
+    if (current.queuedMessages.some((m) => m.status === 'sending')) return null;
+
+    const pending = current.queuedMessages.filter((m) => m.status === 'queued');
+    if (pending.length === 0) return null;
+
+    if (combineAll && pending.length > 1) {
+      const combinedEntry: QueuedMessageRecord = {
+        id: pending[0].id,
+        conversationId: targetId,
+        content: pending.map((p) => p.content).join('\n\n'),
+        status: 'sending',
+        createdAt: pending[0].createdAt,
+      };
+      const pendingIds = new Set(pending.map((p) => p.id));
+      const nextQueue = [
+        ...current.queuedMessages.filter((m) => !pendingIds.has(m.id)),
+        combinedEntry,
+      ];
+      const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+      set({ queuedMessages: nextQueue, conversations });
+      return combinedEntry;
+    }
+
+    const first = pending[0];
+    const claimed: QueuedMessageRecord = { ...first, status: 'sending' };
+    const nextQueue = current.queuedMessages.map((m) => (m.id === first.id ? claimed : m));
+    const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+    set({ queuedMessages: nextQueue, conversations });
+    return claimed;
+  },
+
+  markQueuedMessageStatus: (messageId, status, error) => {
+    const current = get();
+    const nextQueue =
+      status === 'sent'
+        ? current.queuedMessages.filter((m) => m.id !== messageId)
+        : current.queuedMessages.map((m) =>
+            m.id === messageId ? { ...m, status, error } : m
+          );
+    const conversations = syncActiveRecord(current, { queuedMessages: nextQueue });
+    set({ queuedMessages: nextQueue, conversations });
+  },
 
   deleteConversation: (conversationId: string) => {
     const current = get();

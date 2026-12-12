@@ -1316,6 +1316,22 @@ contextBridge.exposeInMainWorld('agApi', {
       });
       return unwrapIpcResponse<any>(response);
     },
+    getNetworkPolicy: async () => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.GetNetworkPolicyRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: {},
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    setNetworkPolicy: async (payload: { allowRules?: string[]; denyRules?: string[] }) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.SetNetworkPolicyRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
   },
   skills: {
     list: async (workspacePath?: string) => {
@@ -1342,6 +1358,36 @@ contextBridge.exposeInMainWorld('agApi', {
       });
       return unwrapIpcResponse<any>(response);
     },
+    saveCustom: async (payload: {
+      name: string;
+      description: string;
+      instructions: string;
+      slug?: string;
+      workspacePath?: string;
+    }) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.SaveCustomRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    deleteCustom: async (id: string, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.DeleteCustomRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    importMarkdown: async (markdown: string, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Skills.ImportSkillRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { markdown, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
   },
   hooks: {
     list: async (workspacePath?: string) => {
@@ -1365,6 +1411,37 @@ contextBridge.exposeInMainWorld('agApi', {
         version: ProtocolVersion.V1,
         requestId: crypto.randomUUID(),
         payload: { limit },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    saveHook: async (payload: {
+      id?: string;
+      name: string;
+      event: string;
+      action?: 'audit_note' | 'command';
+      command?: string;
+      workspacePath?: string;
+    }) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.SaveHookRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    deleteHook: async (id: string, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.DeleteHookRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, workspacePath },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    testHook: async (id: string, workspacePath?: string) => {
+      const response = await ipcRenderer.invoke(Channels.Hooks.TestHookRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { id, workspacePath },
       });
       return unwrapIpcResponse<any>(response);
     },

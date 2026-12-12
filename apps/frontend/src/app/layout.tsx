@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { Inter } from 'next/font/google';
+import { Inter, JetBrains_Mono } from 'next/font/google';
 import '@/styles/globals.css';
 import { Providers } from '@/providers';
 import { ClientShell } from '@/components/layout/ClientShell';
@@ -13,7 +13,8 @@ if (typeof window === 'undefined' && typeof (globalThis as any).navigator === 'u
   });
 }
 
-const inter = Inter({ subsets: ['latin'] });
+const inter = Inter({ subsets: ['latin'], variable: '--font-inter' });
+const jetbrains = JetBrains_Mono({ subsets: ['latin'], variable: '--font-jetbrains' });
 
 export const metadata: Metadata = {
   title: 'Gravitron IDE',
@@ -23,7 +24,7 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className={inter.className}>
+      <body className={`${inter.variable} ${jetbrains.variable} font-sans`}>
         <Providers>
           <ClientShell>{children}</ClientShell>
         </Providers>

@@ -16,6 +16,8 @@ release/
 *.blockmap
 builder-debug.yml
 builder-effective-config.yaml
+scratch/packaged-8b2/
+apps/electron/resources/extension-sandbox/
 
 # Environment Variables & Secrets
 .env

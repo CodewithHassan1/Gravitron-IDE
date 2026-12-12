@@ -14,7 +14,7 @@ export function EditorArea() {
 
   if (!isBootstrapped) {
     return (
-      <div className="flex-1 flex items-center justify-center bg-background overflow-hidden relative">
+      <div className="flex-1 flex items-center justify-center bg-ide-background overflow-hidden relative">
         <LoadingState title="Loading Workspace Intelligence" subtitle={bootstrapStage} />
       </div>
     );
@@ -25,7 +25,7 @@ export function EditorArea() {
   }
 
   return (
-    <div className="flex-1 flex flex-row h-full bg-background overflow-hidden">
+    <div className="flex-1 flex flex-row h-full bg-ide-background overflow-hidden">
       {groups.map((group) => (
         <EditorGroup key={group.id} group={group} />
       ))}

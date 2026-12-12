@@ -382,11 +382,11 @@ export function ExplorerView() {
             </button>
           </div>
         )}
-        <div className="px-2 py-1 flex-shrink-0 border-b border-border/50">
+        <div className="px-2 py-1 flex-shrink-0 border-b border-ide-border">
           <input
             type="text"
             placeholder="Filter explorer..."
-            className="w-full text-xs bg-muted border border-border/50 rounded-sm px-2 py-1 outline-none focus:ring-1 focus:ring-ring transition-all"
+            className="w-full text-xs bg-ide-background border border-ide-border rounded-control px-2 py-1 text-ide-foreground placeholder:text-ide-muted outline-none focus:border-ide-accent transition-all"
             value={searchFilter}
             onChange={(e) => useWorkspaceTreeStore.getState().setSearchFilter(e.target.value)}
           />
@@ -394,7 +394,7 @@ export function ExplorerView() {
         <DndContext sensors={sensors} onDragOver={handleDragOver} onDragEnd={handleDragEnd}>
           <div
             ref={parentRef}
-            className={`flex-1 w-full overflow-auto outline-none transition-all ${isFocused ? 'ring-1 ring-blue-500' : ''}`}
+            className={`flex-1 w-full overflow-auto custom-scrollbar outline-none transition-all ${isFocused ? 'ring-1 ring-ide-accent/60' : ''}`}
             tabIndex={0}
             onKeyDown={handleKeyDown}
             onFocus={() => {
@@ -440,9 +440,9 @@ export function ExplorerView() {
             </div>
           </div>
         </DndContext>
-        <div className="flex-shrink-0 border-t border-border/50">
+        <div className="flex-shrink-0 border-t border-ide-border">
           <details className="group">
-            <summary className="flex items-center px-4 py-1 text-xs font-semibold uppercase tracking-wider text-foreground cursor-pointer hover:bg-accent/50 select-none">
+            <summary className="flex items-center px-4 py-1 text-[11px] font-semibold uppercase tracking-wider text-ide-muted cursor-pointer hover:bg-white/5 select-none">
               <span className="flex-1">Outline</span>
               <svg
                 className="w-4 h-4 transition-transform group-open:rotate-180"
@@ -456,12 +456,12 @@ export function ExplorerView() {
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
             </summary>
-            <div className="bg-background h-[200px]">
+            <div className="bg-ide-background h-[200px]">
               <OutlineView />
             </div>
           </details>
-          <details className="group border-t border-border/50">
-            <summary className="flex items-center px-4 py-1 text-xs font-semibold uppercase tracking-wider text-foreground cursor-pointer hover:bg-accent/50 select-none">
+          <details className="group border-t border-ide-border">
+            <summary className="flex items-center px-4 py-1 text-[11px] font-semibold uppercase tracking-wider text-ide-muted cursor-pointer hover:bg-white/5 select-none">
               <span className="flex-1">Timeline</span>
               <svg
                 className="w-4 h-4 transition-transform group-open:rotate-180"
@@ -475,7 +475,7 @@ export function ExplorerView() {
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
             </summary>
-            <div className="bg-background h-[200px]">
+            <div className="bg-ide-background h-[200px]">
               <TimelineView />
             </div>
           </details>

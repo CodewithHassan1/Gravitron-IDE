@@ -42,7 +42,7 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
   };
 
   return (
-    <div className="flex items-center h-full border-b border-border shrink-0 bg-card pl-2 pr-4 space-x-3">
+    <div className="flex items-center h-full border-b border-ide-border shrink-0 bg-ide-panel pl-2 pr-4 space-x-3">
       {isDockerIsolatedWorkspace && (
         <span
           data-testid="terminal-host-unsandboxed-badge"
@@ -53,9 +53,9 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
         </span>
       )}
       <div className="flex items-center">
-        <div className="flex items-center bg-muted/50 rounded mr-2 border border-border">
+        <div className="flex items-center bg-white/5 rounded-control mr-2 border border-ide-border">
           <div
-            className="w-6 h-6 flex items-center justify-center cursor-pointer hover:bg-muted text-muted-foreground transition-colors"
+            className="w-6 h-6 flex items-center justify-center cursor-pointer hover:bg-white/10 text-ide-muted hover:text-ide-foreground transition-colors"
             onClick={() => {
               TerminalUIHelper.createTerminal(groupId, undefined, selectedProfileId);
             }}
@@ -63,9 +63,9 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
           >
             <Plus className="w-3.5 h-3.5" />
           </div>
-          <div className="relative flex items-center h-6 border-l border-border bg-transparent">
+          <div className="relative flex items-center h-6 border-l border-ide-border bg-transparent">
             <div
-              className="flex items-center px-1.5 h-full cursor-pointer hover:bg-muted text-muted-foreground transition-colors"
+              className="flex items-center px-1.5 h-full cursor-pointer hover:bg-white/10 text-ide-muted hover:text-ide-foreground transition-colors"
               onClick={() => setIsDropdownOpen(!isDropdownOpen)}
               title="Select Terminal Profile"
             >
@@ -75,16 +75,16 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
             {isDropdownOpen && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
-                <div className="absolute top-full left-0 mt-1 w-48 bg-popover border border-border rounded shadow-lg z-50 py-1">
+                <div className="absolute top-full left-0 mt-1 w-48 bg-popover border border-ide-border rounded-control shadow-elevated z-50 py-1">
                   {profiles.map((p) => (
                     <div
                       key={p.id}
-                      className={`px-3 py-1.5 text-xs cursor-pointer hover:bg-muted flex items-center justify-between ${selectedProfileId === p.id ? 'text-primary' : 'text-foreground'}`}
+                      className={`px-3 py-1.5 text-xs cursor-pointer hover:bg-white/5 flex items-center justify-between ${selectedProfileId === p.id ? 'text-ide-accent' : 'text-ide-foreground'}`}
                       onClick={() => handleProfileSelect(p.id)}
                     >
                       {p.name}
                       {selectedProfileId === p.id && (
-                        <div className="w-1.5 h-1.5 rounded-full bg-primary" />
+                        <div className="w-1.5 h-1.5 rounded-full bg-ide-accent" />
                       )}
                     </div>
                   ))}
@@ -95,7 +95,7 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
         </div>
 
         <div
-          className="w-6 h-6 flex items-center justify-center rounded cursor-pointer hover:bg-muted text-muted-foreground transition-colors mr-1"
+          className="w-6 h-6 flex items-center justify-center rounded cursor-pointer hover:bg-white/10 text-ide-muted hover:text-ide-foreground transition-colors mr-1"
           onClick={() => TerminalUIHelper.splitTerminal(groupId, selectedProfileId)}
           title="Split Terminal"
         >
@@ -103,7 +103,7 @@ export function TerminalToolbar({ groupId }: TerminalToolbarProps) {
         </div>
 
         <div
-          className="w-6 h-6 flex items-center justify-center rounded cursor-pointer hover:bg-muted text-muted-foreground transition-colors"
+          className="w-6 h-6 flex items-center justify-center rounded cursor-pointer hover:bg-white/10 text-ide-muted hover:text-ide-foreground transition-colors"
           onClick={() => {
             if (activeTabId) {
               TerminalManager.destroyTerminal(activeTabId);

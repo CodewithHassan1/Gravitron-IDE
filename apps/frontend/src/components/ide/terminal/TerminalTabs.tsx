@@ -12,7 +12,7 @@ export function TerminalTabs({ group }: TerminalTabsProps) {
 
   return (
     <div
-      className="flex items-center h-9 bg-card w-full shrink-0 relative z-10"
+      className="flex items-center h-9 bg-ide-panel w-full shrink-0 relative z-10"
       onClick={() => setActiveGroup(group.id)}
     >
       <div className="flex flex-1 h-full overflow-x-auto custom-scrollbar">
@@ -24,7 +24,7 @@ export function TerminalTabs({ group }: TerminalTabsProps) {
             isActive={tab.id === group.activeTabId}
           />
         ))}
-        <div className="flex-1 border-b border-border" />
+        <div className="flex-1 border-b border-ide-border" />
       </div>
 
       <TerminalToolbar groupId={group.id} />

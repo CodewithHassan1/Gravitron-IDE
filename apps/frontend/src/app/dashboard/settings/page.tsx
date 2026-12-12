@@ -263,7 +263,21 @@ export default function SettingsPage() {
             {updateState?.status === 'not_available' && (
               <div className="p-3 rounded-lg border border-emerald-800/50 bg-emerald-950/30 text-xs text-emerald-300 flex items-center space-x-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Gravitron IDE is up to date ({updateState.currentVersion}).</span>
+                <span data-testid="update-up-to-date">You are up to date (v{updateState.currentVersion}).</span>
+              </div>
+            )}
+
+            {updateState?.status === 'no_published_release' && (
+              <div className="p-3 rounded-lg border border-zinc-700/70 bg-zinc-900/60 text-xs text-zinc-200 flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-zinc-400" />
+                <div>
+                  <div data-testid="update-no-published-release" className="font-semibold">
+                    No published release available.
+                  </div>
+                  {updateState.recoveryHint && (
+                    <div className="text-zinc-400 mt-0.5">{updateState.recoveryHint}</div>
+                  )}
+                </div>
               </div>
             )}
 

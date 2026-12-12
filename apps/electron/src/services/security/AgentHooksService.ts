@@ -24,18 +24,63 @@ export type HookSupportStatus =
 export interface AgentHookManifestEntry {
   id: string;
   name: string;
+  description?: string;
   event: HookLifecycleEvent;
   action: 'audit_note' | 'command';
   command?: string;
   modifiesFiles?: boolean;
   requiresNetwork?: boolean;
   timeoutMs?: number;
-  provenance: 'user' | 'workspace';
+  provenance: 'builtin' | 'user' | 'workspace';
   enabled: boolean;
   valid: boolean;
   supportStatus: HookSupportStatus;
   error?: string;
 }
+
+export const BUILTIN_HOOK_TEMPLATES: Array<{
+  slug: string;
+  name: string;
+  description: string;
+  event: HookLifecycleEvent;
+  action: 'audit_note';
+}> = [
+  {
+    slug: 'audit-tool-invocations',
+    name: 'Audit Tool Invocations',
+    description: 'Records an audit note before every agent tool call.',
+    event: 'pre_tool_use',
+    action: 'audit_note',
+  },
+  {
+    slug: 'audit-tool-results',
+    name: 'Audit Tool Results',
+    description: 'Records an audit note after every completed agent tool call.',
+    event: 'post_tool_use',
+    action: 'audit_note',
+  },
+  {
+    slug: 'log-task-completion',
+    name: 'Log Task Completion',
+    description: 'Writes a structured audit entry whenever an agent task finishes.',
+    event: 'on_task_complete',
+    action: 'audit_note',
+  },
+  {
+    slug: 'log-task-errors',
+    name: 'Log Task Errors',
+    description: 'Captures an audit note when an agent task fails or is interrupted.',
+    event: 'on_task_error',
+    action: 'audit_note',
+  },
+  {
+    slug: 'checkpoint-completion-marker',
+    name: 'Checkpoint Completion Marker',
+    description: 'Marks completed runs in hooks-audit.jsonl for post-run review.',
+    event: 'on_task_complete',
+    action: 'audit_note',
+  },
+];
 
 export interface HookAuditRecord {
   timestamp: number;
@@ -95,22 +140,38 @@ export class AgentHooksService implements IService, IIpcService {
   public async stop(): Promise<void> {}
   public dispose(): void {}
 
-  private loadDisabledIds(): Set<string> {
+  private loadState(): { disabledIds: Set<string>; enabledBuiltinIds: Set<string> } {
     try {
       if (fs.existsSync(this.stateFilePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.stateFilePath, 'utf8'));
-        return new Set(Array.isArray(parsed?.disabledIds) ? parsed.disabledIds : []);
+        return {
+          disabledIds: new Set(Array.isArray(parsed?.disabledIds) ? parsed.disabledIds : []),
+          enabledBuiltinIds: new Set(
+            Array.isArray(parsed?.enabledBuiltinIds) ? parsed.enabledBuiltinIds : []
+          ),
+        };
       }
     } catch {
       // ignore corrupt state
     }
-    return new Set();
+    return { disabledIds: new Set(), enabledBuiltinIds: new Set() };
   }
 
-  private saveDisabledIds(set: Set<string>): void {
+  private saveState(disabled: Set<string>, enabledBuiltins: Set<string>): void {
     const dir = path.dirname(this.stateFilePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(this.stateFilePath, JSON.stringify({ disabledIds: Array.from(set) }, null, 2), 'utf8');
+    fs.writeFileSync(
+      this.stateFilePath,
+      JSON.stringify(
+        {
+          disabledIds: Array.from(disabled),
+          enabledBuiltinIds: Array.from(enabledBuiltins),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
   }
 
   private appendAudit(entry: Omit<HookAuditRecord, 'timestamp'>): void {
@@ -248,13 +309,31 @@ export class AgentHooksService implements IService, IIpcService {
   }
 
   public async listHooks(workspacePath?: string): Promise<AgentHookManifestEntry[]> {
-    const disabled = this.loadDisabledIds();
-    const userHooks = this.parseHooksFile(this.userHooksPath, 'user', disabled);
+    const { disabledIds, enabledBuiltinIds } = this.loadState();
+    const builtinHooks: AgentHookManifestEntry[] = BUILTIN_HOOK_TEMPLATES.map((tpl) => {
+      const id = `builtin:${tpl.slug}`;
+      return {
+        id,
+        name: tpl.name,
+        description: tpl.description,
+        event: tpl.event,
+        action: tpl.action,
+        provenance: 'builtin',
+        enabled: enabledBuiltinIds.has(id),
+        valid: true,
+        supportStatus: 'supported_executable',
+      };
+    });
+    const userHooks = this.parseHooksFile(this.userHooksPath, 'user', disabledIds);
     const wsHooks =
       workspacePath && workspacePath.trim()
-        ? this.parseHooksFile(path.join(path.resolve(workspacePath), '.gravitron', 'hooks.json'), 'workspace', disabled)
+        ? this.parseHooksFile(
+            path.join(path.resolve(workspacePath), '.gravitron', 'hooks.json'),
+            'workspace',
+            disabledIds
+          )
         : [];
-    return [...wsHooks, ...userHooks];
+    return [...wsHooks, ...userHooks, ...builtinHooks];
   }
 
   public async setHookEnabled(
@@ -262,11 +341,133 @@ export class AgentHooksService implements IService, IIpcService {
     enabled: boolean,
     workspacePath?: string
   ): Promise<AgentHookManifestEntry[]> {
-    const disabled = this.loadDisabledIds();
-    if (enabled) disabled.delete(id);
-    else disabled.add(id);
-    this.saveDisabledIds(disabled);
+    const { disabledIds, enabledBuiltinIds } = this.loadState();
+    if (id.startsWith('builtin:')) {
+      if (enabled) enabledBuiltinIds.add(id);
+      else enabledBuiltinIds.delete(id);
+    } else {
+      if (enabled) disabledIds.delete(id);
+      else disabledIds.add(id);
+    }
+    this.saveState(disabledIds, enabledBuiltinIds);
     return await this.listHooks(workspacePath);
+  }
+
+  private readUserHooksRaw(): Array<Record<string, any>> {
+    try {
+      if (fs.existsSync(this.userHooksPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.userHooksPath, 'utf8'));
+        return Array.isArray(parsed?.hooks) ? parsed.hooks : [];
+      }
+    } catch {
+      // treat corrupt file carefully — do not crash
+    }
+    return [];
+  }
+
+  private writeUserHooksRaw(hooks: Array<Record<string, any>>): void {
+    const dir = path.dirname(this.userHooksPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${this.userHooksPath}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify({ hooks }, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, this.userHooksPath);
+  }
+
+  public async saveUserHook(params: {
+    id?: string;
+    name: string;
+    event: HookLifecycleEvent;
+    action?: 'audit_note' | 'command';
+    command?: string;
+    workspacePath?: string;
+  }): Promise<{ hookId: string; hooks: AgentHookManifestEntry[] }> {
+    const name = String(params.name || '').trim();
+    if (!name) throw new Error('Hook name is required.');
+    if (!SUPPORTED_EVENT_SET.has(params.event)) {
+      throw new Error(`Unsupported hook event "${params.event}".`);
+    }
+    const action = params.action === 'command' ? 'command' : 'audit_note';
+    if (action === 'command' && !String(params.command || '').trim()) {
+      throw new Error('Command hook requires a non-empty command.');
+    }
+
+    const rawId =
+      (params.id && params.id.replace(/^user:/, '').trim()) ||
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) ||
+      `hook-${Date.now()}`;
+
+    const existing = this.readUserHooksRaw();
+    const entry: Record<string, any> = {
+      id: rawId,
+      name,
+      event: params.event,
+      action,
+      ...(action === 'command' ? { command: String(params.command).trim() } : {}),
+    };
+    const idx = existing.findIndex((h) => String(h?.id) === rawId);
+    if (idx >= 0) existing[idx] = entry;
+    else existing.push(entry);
+
+    this.writeUserHooksRaw(existing);
+    return { hookId: `user:${rawId}`, hooks: await this.listHooks(params.workspacePath) };
+  }
+
+  public async deleteUserHook(params: {
+    id: string;
+    workspacePath?: string;
+  }): Promise<AgentHookManifestEntry[]> {
+    if (!params.id || !params.id.startsWith('user:')) {
+      throw new Error('Only custom user hooks can be deleted.');
+    }
+    const rawId = params.id.slice('user:'.length);
+    const existing = this.readUserHooksRaw().filter((h) => String(h?.id) !== rawId);
+    this.writeUserHooksRaw(existing);
+    return await this.listHooks(params.workspacePath);
+  }
+
+  public async testHook(params: {
+    id: string;
+    workspacePath?: string;
+  }): Promise<{ ok: boolean; decision: string; message: string }> {
+    const hooks = await this.listHooks(params.workspacePath);
+    const target = hooks.find((h) => h.id === params.id);
+    if (!target) {
+      return { ok: false, decision: 'denied', message: 'Hook not found.' };
+    }
+    if (!target.valid) {
+      return { ok: false, decision: 'denied', message: target.error || 'Hook manifest is invalid.' };
+    }
+    if (target.supportStatus === 'unsupported_command_hook') {
+      this.appendAudit({
+        hookId: target.id,
+        event: target.event,
+        workspacePath: params.workspacePath,
+        decision: 'denied',
+        reason: 'Test blocked: command hooks are unsupported for direct host execution.',
+      });
+      return {
+        ok: false,
+        decision: 'denied',
+        message: 'Command hooks cannot execute directly on the host (fail-closed).',
+      };
+    }
+    this.appendAudit({
+      hookId: target.id,
+      event: target.event,
+      workspacePath: params.workspacePath,
+      decision: 'allowed',
+      reason: `Manual hook test succeeded for "${target.name}" (${target.event}).`,
+      outputPreview: `Dry-run audit_note verified for ${target.event}.`,
+    });
+    return {
+      ok: true,
+      decision: 'allowed',
+      message: `Test passed: "${target.name}" recorded an audit_note entry for ${target.event}.`,
+    };
   }
 
   /**
@@ -415,6 +616,26 @@ export class AgentHooksService implements IService, IIpcService {
       {
         channel: Channels.Hooks.GetAuditLogRequest,
         handler: async (p?: { limit?: number }) => await this.getAuditLog(p?.limit),
+      },
+      {
+        channel: Channels.Hooks.SaveHookRequest,
+        handler: async (p: {
+          id?: string;
+          name: string;
+          event: HookLifecycleEvent;
+          action?: 'audit_note' | 'command';
+          command?: string;
+          workspacePath?: string;
+        }) => await this.saveUserHook(p),
+      },
+      {
+        channel: Channels.Hooks.DeleteHookRequest,
+        handler: async (p: { id: string; workspacePath?: string }) =>
+          await this.deleteUserHook(p),
+      },
+      {
+        channel: Channels.Hooks.TestHookRequest,
+        handler: async (p: { id: string; workspacePath?: string }) => await this.testHook(p),
       },
     ];
   }

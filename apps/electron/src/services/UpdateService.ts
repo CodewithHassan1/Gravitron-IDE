@@ -53,6 +53,78 @@ export function isTrustedUpdateUrl(urlStr: string): boolean {
   }
 }
 
+export type UpdateErrorClassification =
+  | 'no_published_releases'
+  | 'network_error'
+  | 'auth_error'
+  | 'invalid_feed'
+  | 'malformed_metadata'
+  | 'generic_error';
+
+export function classifyUpdateError(err: unknown): {
+  kind: UpdateErrorClassification;
+  message: string;
+  recoveryHint: string;
+} {
+  const raw = String((err as any)?.message || err || '').trim();
+  const lower = raw.toLowerCase();
+
+  // GitHub updater throws "No published versions on GitHub" when no release has been published yet.
+  // Never misclassify missing releases as "You are up to date."
+  if (
+    lower.includes('no published versions on github') ||
+    lower.includes('unable to find latest version on github')
+  ) {
+    return {
+      kind: 'no_published_releases',
+      message: 'No published release available.',
+      recoveryHint: 'No release has been published to the configured update channel yet.',
+    };
+  }
+
+  if (
+    /enotfound|econnrefused|econnreset|etimedout|err_internet_disconnected|err_name_not_resolved|fetch failed|network/i.test(
+      raw
+    )
+  ) {
+    return {
+      kind: 'network_error',
+      message: 'Unable to reach the update server due to a network error.',
+      recoveryHint: 'Check your internet connection and retry from Settings → About → Updates.',
+    };
+  }
+
+  if (/\b(401|403)\b|unauthorized|forbidden|authentication|rate limit/i.test(raw)) {
+    return {
+      kind: 'auth_error',
+      message: 'Update server rejected the request due to authentication or permissions.',
+      recoveryHint: 'Verify update feed access permissions and try again later.',
+    };
+  }
+
+  if (/sha-?512|integrity|malformed|invalid.*metadata|parse|yaml/i.test(raw)) {
+    return {
+      kind: 'malformed_metadata',
+      message: 'Release metadata is malformed or failed integrity validation.',
+      recoveryHint: 'Do not install unverified updates. Retry later or contact release support.',
+    };
+  }
+
+  if (/https|feed|404|500|502|503|504/i.test(raw)) {
+    return {
+      kind: 'invalid_feed',
+      message: raw || 'Configured update feed is unavailable.',
+      recoveryHint: 'Verify the update feed configuration or try again later.',
+    };
+  }
+
+  return {
+    kind: 'generic_error',
+    message: raw || 'Unable to check for updates.',
+    recoveryHint: 'Retry from Settings → About → Updates.',
+  };
+}
+
 export class UpdateService implements IService, ILifecycleService, IIpcService {
   public readonly id = ServiceIds.Update;
   public readonly dependencies = [ServiceIds.Window];
@@ -168,6 +240,8 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
         lastCheckedAt: Date.now(),
         availableRelease: undefined,
         popupVisible: false,
+        error: undefined,
+        recoveryHint: `You are up to date (v${this.getCurrentVersion()}).`,
       });
     });
 
@@ -194,10 +268,22 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
     });
 
     autoUpdater.on('error', (err) => {
+      const classified = classifyUpdateError(err);
+      if (classified.kind === 'no_published_releases') {
+        this.updateState({
+          status: 'no_published_release',
+          lastCheckedAt: Date.now(),
+          availableRelease: undefined,
+          popupVisible: false,
+          error: undefined,
+          recoveryHint: classified.recoveryHint,
+        });
+        return;
+      }
       this.updateState({
         status: 'error',
-        error: err?.message || 'Update check or download failed.',
-        recoveryHint: 'Verify your internet connection and retry, or check Settings -> About -> Updates.',
+        error: classified.message,
+        recoveryHint: classified.recoveryHint,
       });
     });
   }
@@ -210,6 +296,8 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
         status: 'not_available',
         lastCheckedAt: Date.now(),
         popupVisible: false,
+        error: undefined,
+        recoveryHint: `You are up to date (v${current}).`,
       });
       return;
     }
@@ -219,6 +307,8 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
         status: 'not_available',
         lastCheckedAt: Date.now(),
         popupVisible: false,
+        error: undefined,
+        recoveryHint: `You are up to date (v${current}).`,
       });
       return;
     }
@@ -354,15 +444,32 @@ export class UpdateService implements IService, ILifecycleService, IIpcService {
 
       const result = await autoUpdater.checkForUpdates();
       if (!result || !result.updateInfo) {
-        this.updateState({ status: 'not_available', lastCheckedAt: Date.now() });
+        this.updateState({
+          status: 'no_published_release',
+          lastCheckedAt: Date.now(),
+          error: undefined,
+          recoveryHint: 'No published release metadata was returned by the update server.',
+        });
       }
     } catch (err: any) {
-      this.updateState({
-        status: 'error',
-        lastCheckedAt: Date.now(),
-        error: err?.message || 'Unable to check for updates.',
-        recoveryHint: 'Check your network connection or try again later from Settings -> About -> Updates.',
-      });
+      const classified = classifyUpdateError(err);
+      if (classified.kind === 'no_published_releases') {
+        this.updateState({
+          status: 'no_published_release',
+          lastCheckedAt: Date.now(),
+          availableRelease: undefined,
+          popupVisible: false,
+          error: undefined,
+          recoveryHint: classified.recoveryHint,
+        });
+      } else {
+        this.updateState({
+          status: 'error',
+          lastCheckedAt: Date.now(),
+          error: classified.message,
+          recoveryHint: classified.recoveryHint,
+        });
+      }
     }
     return this.getState();
   }

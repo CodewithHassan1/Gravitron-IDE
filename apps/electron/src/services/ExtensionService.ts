@@ -13,12 +13,14 @@ import {
   ExtensionHostLogEntry,
   ExtensionHostNotification,
   ExtensionIsolationAvailability,
+  ExtensionIsolationBackend,
   ExtensionPermission,
   IsolatedExtensionInstance,
   SUPPORTED_EXTENSION_API_VERSION,
 } from './ExtensionHostRunner';
 
 import {
+  abortAllEgressRequests,
   abortEgressForExtension,
   EgressFetchRequest,
   EgressFetchResult,
@@ -77,7 +79,7 @@ export interface InstalledExtensionRecord {
   commands: ExtensionCommandContribution[];
   registeredCommands: string[];
   runtimeStatus: ExtensionRuntimeStatus;
-  backend: 'docker_isolated';
+  backend: ExtensionIsolationBackend;
   networkRequested: boolean;
   networkApproved: boolean;
   networkActive: boolean;
@@ -92,6 +94,8 @@ interface ExtensionStateFile {
   disabledIds: string[];
   approvedNetworkIds: string[];
   allowedDomainsById: Record<string, string[]>;
+  globalNetworkAllowRules?: string[];
+  globalNetworkDenyRules?: string[];
 }
 
 interface ExtensionRuntimeState {
@@ -234,6 +238,12 @@ export class ExtensionService implements IService, IIpcService {
             parsed?.allowedDomainsById && typeof parsed.allowedDomainsById === 'object'
               ? parsed.allowedDomainsById
               : {},
+          globalNetworkAllowRules: Array.isArray(parsed?.globalNetworkAllowRules)
+            ? parsed.globalNetworkAllowRules
+            : [],
+          globalNetworkDenyRules: Array.isArray(parsed?.globalNetworkDenyRules)
+            ? parsed.globalNetworkDenyRules
+            : [],
         };
       }
     } catch {
@@ -425,7 +435,7 @@ export class ExtensionService implements IService, IIpcService {
         commands,
         registeredCommands: rt?.registeredCommands ?? [],
         runtimeStatus,
-        backend: 'docker_isolated',
+        backend: rt?.instance?.getBackend() ?? (process.platform === 'win32' ? 'windows_appcontainer' : 'docker_isolated'),
         networkRequested,
         networkApproved,
         networkActive,
@@ -680,18 +690,27 @@ export class ExtensionService implements IService, IIpcService {
       extensionDir: target.installPath,
       mainRelativePath: target.main,
       permissions: target.permissions,
+      backend: isolation.backend,
+      windowsLauncherPath: isolation.launcherPath,
       networkApproved,
       allowedDomains: target.allowedDomains,
       onEgressFetch: async (req: EgressFetchRequest): Promise<EgressFetchResult> => {
-        // Re-check live persisted state on every request so revocation is instant
+        // Re-check live persisted state on every request so revocation and global deny rules are instant
         const liveState = this.loadState();
         const isStillApproved =
           target.networkRequested && liveState.approvedNetworkIds.includes(target.id);
-        const liveDomains = liveState.allowedDomainsById[target.id] || [];
+        const liveDomains = Array.from(
+          new Set([
+            ...(liveState.allowedDomainsById[target.id] || []),
+            ...(liveState.globalNetworkAllowRules || []),
+          ])
+        );
+        const liveDeniedDomains = liveState.globalNetworkDenyRules || [];
         return await executeGuardedEgressFetch(req, {
           extensionId: target.id,
           networkApproved: isStillApproved,
           allowedDomains: liveDomains,
+          deniedDomains: liveDeniedDomains,
           allowHttp: this.egressTestOverrides?.allowHttp,
           allowLoopbackForTest: this.egressTestOverrides?.allowLoopbackForTest,
           lookupFn: this.egressTestOverrides?.lookupFn,
@@ -745,7 +764,7 @@ export class ExtensionService implements IService, IIpcService {
       this.appendAudit({
         action: 'activate',
         extensionId: id,
-        detail: `Activated in Docker host (--network none; ${activation.registeredCommands.length} commands)`,
+        detail: `Activated in ${instance.getBackend()} host (OS network denied; ${activation.registeredCommands.length} commands)`,
         networkMode: instance.isNetworkEnabled() ? 'egress_proxy_approved' : 'none',
       });
       const updated = (await this.listExtensions()).extensions.find((e) => e.id === id);
@@ -975,6 +994,57 @@ export class ExtensionService implements IService, IIpcService {
     return { extensions: (await this.listExtensions()).extensions };
   }
 
+  public async getGlobalNetworkPolicy(): Promise<{
+    allowRules: string[];
+    denyRules: string[];
+  }> {
+    const state = this.loadState();
+    return {
+      allowRules: Array.isArray(state.globalNetworkAllowRules)
+        ? [...state.globalNetworkAllowRules]
+        : [],
+      denyRules: Array.isArray(state.globalNetworkDenyRules)
+        ? [...state.globalNetworkDenyRules]
+        : [],
+    };
+  }
+
+  public async setGlobalNetworkPolicy(params: {
+    allowRules?: string[];
+    denyRules?: string[];
+  }): Promise<{ allowRules: string[]; denyRules: string[]; rejected: string[] }> {
+    const state = this.loadState();
+    const rejected: string[] = [];
+    const normalizeList = (raw?: string[], fallback: string[] = []): string[] => {
+      if (!Array.isArray(raw)) return fallback;
+      const out = new Set<string>();
+      for (const item of raw) {
+        const norm = normalizeAllowedDomain(String(item || ''));
+        if (norm) out.add(norm);
+        else if (String(item || '').trim()) rejected.push(String(item).trim());
+      }
+      return Array.from(out);
+    };
+
+    const prevDenyCount = (state.globalNetworkDenyRules || []).length;
+    const nextAllow = normalizeList(params.allowRules, state.globalNetworkAllowRules || []);
+    const nextDeny = normalizeList(params.denyRules, state.globalNetworkDenyRules || []);
+    state.globalNetworkAllowRules = nextAllow;
+    state.globalNetworkDenyRules = nextDeny;
+    this.saveState(state);
+
+    // If deny rules changed, abort active in-flight egress requests immediately
+    if (nextDeny.length >= prevDenyCount && nextDeny.length > 0) {
+      abortAllEgressRequests();
+    }
+    this.appendAudit({
+      action: 'network_grant',
+      extensionId: 'global-policy',
+      detail: `Updated global network policy (allow=${nextAllow.length}, deny=${nextDeny.length})`,
+    });
+    return { allowRules: nextAllow, denyRules: nextDeny, rejected };
+  }
+
   public registerHandlers(): IpcHandlerRegistration[] {
     return [
       {
@@ -1019,6 +1089,15 @@ export class ExtensionService implements IService, IIpcService {
       {
         channel: Channels.Extensions.GetAuditLogRequest,
         handler: async (p?: { limit?: number }) => await this.getAuditLog(p?.limit),
+      },
+      {
+        channel: Channels.Extensions.GetNetworkPolicyRequest,
+        handler: async () => await this.getGlobalNetworkPolicy(),
+      },
+      {
+        channel: Channels.Extensions.SetNetworkPolicyRequest,
+        handler: async (p: { allowRules?: string[]; denyRules?: string[] }) =>
+          await this.setGlobalNetworkPolicy(p || {}),
       },
     ];
   }

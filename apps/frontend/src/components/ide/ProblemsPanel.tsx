@@ -104,14 +104,16 @@ export function ProblemsPanel() {
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-border/60 shrink-0">
+      <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-ide-border shrink-0">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => setSeverityFilter('all')}
             className={cn(
-              'px-2 py-0.5 rounded text-[11px]',
-              severityFilter === 'all' ? 'bg-primary/20 text-primary' : 'text-muted-foreground hover:bg-muted'
+              'px-2.5 py-0.5 rounded-pill text-[11px] font-medium border transition-colors',
+              severityFilter === 'all'
+                ? 'bg-ide-accent/15 text-ide-accent border-ide-accent/30'
+                : 'text-ide-muted border-ide-border hover:bg-white/5'
             )}
           >
             All ({diagnostics.length})
@@ -120,8 +122,10 @@ export function ProblemsPanel() {
             type="button"
             onClick={() => setSeverityFilter('error')}
             className={cn(
-              'px-2 py-0.5 rounded text-[11px] inline-flex items-center gap-1',
-              severityFilter === 'error' ? 'bg-red-500/20 text-red-300' : 'text-muted-foreground hover:bg-muted'
+              'px-2.5 py-0.5 rounded-pill text-[11px] font-medium border transition-colors inline-flex items-center gap-1',
+              severityFilter === 'error'
+                ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                : 'text-ide-muted border-ide-border hover:bg-white/5'
             )}
           >
             <AlertCircle className="w-3 h-3 text-red-400" />
@@ -131,8 +135,10 @@ export function ProblemsPanel() {
             type="button"
             onClick={() => setSeverityFilter('warning')}
             className={cn(
-              'px-2 py-0.5 rounded text-[11px] inline-flex items-center gap-1',
-              severityFilter === 'warning' ? 'bg-yellow-500/20 text-yellow-300' : 'text-muted-foreground hover:bg-muted'
+              'px-2.5 py-0.5 rounded-pill text-[11px] font-medium border transition-colors inline-flex items-center gap-1',
+              severityFilter === 'warning'
+                ? 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40'
+                : 'text-ide-muted border-ide-border hover:bg-white/5'
             )}
           >
             <AlertTriangle className="w-3 h-3 text-yellow-400" />
@@ -144,7 +150,7 @@ export function ProblemsPanel() {
           {workspaceTsMeta.compilerVersion && !workspaceTsMeta.configError && (
             <span
               data-testid="workspace-ts-status"
-              className="text-[10px] text-muted-foreground font-mono hidden sm:inline"
+              className="text-[10px] text-ide-muted font-mono hidden sm:inline"
             >
               TS {workspaceTsMeta.compilerVersion}
               {workspaceTsMeta.fileCount !== undefined ? ` · ${workspaceTsMeta.fileCount} files` : ''}
@@ -155,7 +161,7 @@ export function ProblemsPanel() {
             data-testid="refresh-ts-diagnostics-btn"
             title="Run Workspace TypeScript Diagnostics"
             onClick={() => void runWorkspaceTsDiagnostics()}
-            className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+            className="p-1 rounded text-ide-muted hover:text-ide-foreground hover:bg-white/5"
           >
             <RefreshCw className={cn('w-3.5 h-3.5', workspaceTsMeta.loading && 'animate-spin')} />
           </button>
@@ -164,14 +170,14 @@ export function ProblemsPanel() {
             placeholder="Filter problems..."
             value={textFilter}
             onChange={(e) => setTextFilter(e.target.value)}
-            className="px-2 py-0.5 rounded bg-background border border-border text-[11px] outline-none focus:border-[#00f0ff] w-40"
+            className="px-2 py-0.5 rounded-control bg-ide-background border border-ide-border text-[11px] text-ide-foreground placeholder:text-ide-muted outline-none focus:border-ide-accent w-40"
           />
           {diagnostics.length > 0 && (
             <button
               type="button"
               title="Clear Problems"
               onClick={() => clearDiagnostics()}
-              className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+              className="p-1 rounded text-ide-muted hover:text-ide-foreground hover:bg-white/5"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -189,7 +195,7 @@ export function ProblemsPanel() {
       )}
 
       {filtered.length === 0 ? (
-        <div className="text-muted-foreground p-2">
+        <div className="text-ide-muted p-2">
           {diagnostics.length === 0
             ? 'No problems have been detected in the workspace.'
             : 'No problems match the current filter.'}
@@ -198,10 +204,10 @@ export function ProblemsPanel() {
         <div className="flex-1 overflow-y-auto">
           {Object.entries(grouped).map(([uri, items]) => (
             <div key={uri} className="mb-4">
-              <div className="font-semibold px-2 py-1 bg-muted/30 sticky top-0 flex items-center">
-                <span className="text-foreground">{uri.split('/').pop()}</span>
-                <span className="ml-2 text-muted-foreground opacity-60 font-normal">{uri}</span>
-                <span className="ml-2 px-1.5 py-0.5 rounded-full bg-muted text-[10px]">
+              <div className="font-semibold px-2 py-1 bg-white/5 sticky top-0 flex items-center">
+                <span className="text-ide-foreground">{uri.split('/').pop()}</span>
+                <span className="ml-2 text-ide-muted font-normal">{uri}</span>
+                <span className="ml-2 px-1.5 py-0.5 rounded-pill bg-ide-accent/10 text-ide-accent text-[10px]">
                   {items.length}
                 </span>
               </div>
@@ -209,13 +215,13 @@ export function ProblemsPanel() {
                 {items.map((d) => (
                   <div
                     key={d.id}
-                    className="flex items-start px-4 py-1.5 hover:bg-muted/50 cursor-pointer"
+                    className="flex items-start px-4 py-1.5 hover:bg-white/5 cursor-pointer"
                     onClick={() => NavigationEngine.revealLine(uri, d.line, d.column)}
                   >
                     {getIcon(d.severity)}
                     <div className="flex-1 flex flex-col">
-                      <span className="text-foreground">{d.message}</span>
-                      <div className="flex text-muted-foreground opacity-60 mt-0.5 space-x-2">
+                      <span className="text-ide-foreground">{d.message}</span>
+                      <div className="flex text-ide-muted mt-0.5 space-x-2">
                         {d.source && <span>[{d.source}]</span>}
                         {d.code && <span>{d.code}</span>}
                         <span>

@@ -234,16 +234,16 @@ export function SourceControlView() {
   };
 
   return (
-    <div className="flex flex-col h-full bg-card text-xs overflow-hidden select-none">
+    <div className="flex flex-col h-full bg-ide-panel text-xs overflow-hidden select-none">
       {/* Header & Remote Actions */}
-      <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2 shrink-0">
+      <div className="px-3 py-2 border-b border-ide-border flex items-center justify-between gap-2 shrink-0">
         <button
           type="button"
           onClick={() => setShowBranchBox((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-muted/60 hover:bg-muted text-foreground font-mono text-[11px] truncate max-w-[140px]"
+          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-pill bg-white/5 hover:bg-white/10 text-ide-foreground font-mono text-[11px] truncate max-w-[140px] border border-ide-border"
           title="Switch or create branch"
         >
-          <GitBranch className="w-3.5 h-3.5 text-[#00f0ff] shrink-0" />
+          <GitBranch className="w-3.5 h-3.5 text-ide-accent shrink-0" />
           <span className="truncate">{status?.branch || '...'}</span>
           {(status?.ahead || 0) > 0 && <span className="text-emerald-400">↑{status?.ahead}</span>}
           {(status?.behind || 0) > 0 && <span className="text-amber-400">↓{status?.behind}</span>}
@@ -292,14 +292,14 @@ export function SourceControlView() {
 
       {/* Branch Switcher / Creator */}
       {showBranchBox && (
-        <div className="p-2.5 border-b border-border bg-background/60 flex flex-col gap-2 shrink-0">
+        <div className="p-2.5 border-b border-ide-border bg-ide-background/60 flex flex-col gap-2 shrink-0">
           <div className="flex gap-1.5">
             <input
               type="text"
               placeholder="New branch name..."
               value={newBranchName}
               onChange={(e) => setNewBranchName(e.target.value)}
-              className="flex-1 px-2 py-1 rounded bg-background border border-border text-xs outline-none focus:border-[#00f0ff]"
+              className="flex-1 px-2 py-1 rounded-control bg-ide-background border border-ide-border text-xs text-ide-foreground placeholder:text-ide-muted outline-none focus:border-ide-accent"
             />
             <button
               type="button"
@@ -311,7 +311,7 @@ export function SourceControlView() {
                   setShowBranchBox(false);
                 })
               }
-              className="px-2 py-1 rounded bg-[#0055ff] hover:bg-[#1a66ff] text-white text-[11px] font-medium disabled:opacity-50"
+              className="px-2 py-1 rounded-control bg-gt-accent-2 hover:bg-gt-accent-2/80 text-white text-[11px] font-medium disabled:opacity-50"
             >
               Create
             </button>
@@ -329,7 +329,7 @@ export function SourceControlView() {
                   }
                   className={cn(
                     'flex items-center gap-1.5 truncate text-left flex-1',
-                    b.current ? 'text-[#00f0ff] font-semibold' : 'text-foreground'
+                    b.current ? 'text-ide-accent font-semibold' : 'text-ide-foreground'
                   )}
                 >
                   {b.current && <Check className="w-3 h-3 shrink-0" />}
@@ -365,7 +365,7 @@ export function SourceControlView() {
       )}
 
       {/* Commit Box */}
-      <div className="p-2.5 border-b border-border flex flex-col gap-2 shrink-0">
+      <div className="p-2.5 border-b border-ide-border flex flex-col gap-2 shrink-0">
         <textarea
           rows={2}
           placeholder="Commit message (Ctrl+Enter to commit)"
@@ -381,7 +381,7 @@ export function SourceControlView() {
               });
             }
           }}
-          className="w-full rounded bg-background border border-border p-2 text-xs text-foreground outline-none focus:border-[#00f0ff] resize-none"
+          className="w-full rounded-control bg-ide-background border border-ide-border p-2 text-xs text-ide-foreground placeholder:text-ide-muted outline-none focus:border-ide-accent resize-none"
         />
         <div className="flex items-center justify-between gap-2">
           <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer">
@@ -404,7 +404,7 @@ export function SourceControlView() {
                 setNotice(`Committed ${res.hash}`);
               })
             }
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#0055ff] hover:bg-[#1a66ff] text-white font-medium text-xs disabled:opacity-45"
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-control bg-gt-accent-2 hover:bg-gt-accent-2/80 text-white font-medium text-xs disabled:opacity-45"
           >
             <GitCommit className="w-3.5 h-3.5" />
             <span>{busyOp === 'Commit' ? 'Committing...' : 'Commit'}</span>
@@ -541,9 +541,9 @@ export function SourceControlView() {
 
         {/* Inline Diff Preview */}
         {diffPreview && (
-          <div className="border-b border-border bg-background/90">
-            <div className="px-2.5 py-1 flex items-center justify-between border-b border-border/60 text-[11px]">
-              <span className="font-mono truncate text-[#00f0ff]">
+          <div className="border-b border-ide-border bg-ide-background/90">
+            <div className="px-2.5 py-1 flex items-center justify-between border-b border-ide-border text-[11px]">
+              <span className="font-mono truncate text-ide-accent">
                 {diffPreview.path} ({diffPreview.staged ? 'Staged' : 'Working'})
               </span>
               <button
@@ -554,7 +554,7 @@ export function SourceControlView() {
                 Close
               </button>
             </div>
-            <pre className="p-2 text-[10px] font-mono overflow-x-auto max-h-48 whitespace-pre text-zinc-300">
+            <pre className="p-2 text-[10px] font-mono overflow-x-auto max-h-48 whitespace-pre text-ide-foreground">
               {diffPreview.text}
             </pre>
           </div>
@@ -579,7 +579,7 @@ export function SourceControlView() {
                 <div key={c.hash} className="px-2.5 py-1.5 hover:bg-muted/30">
                   <div className="text-foreground truncate font-medium">{c.message}</div>
                   <div className="text-[10px] text-muted-foreground flex items-center justify-between mt-0.5">
-                    <span className="font-mono text-[#00f0ff]">{c.shortHash}</span>
+                    <span className="font-mono text-ide-accent">{c.shortHash}</span>
                     <span className="truncate ml-2">
                       {c.author} · {c.date}
                     </span>

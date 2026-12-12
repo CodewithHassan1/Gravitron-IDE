@@ -37,13 +37,13 @@ function DebugConsoleView() {
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-border/60 shrink-0 text-[11px] text-muted-foreground">
+      <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-ide-border shrink-0 text-[11px] text-ide-muted">
         <span>Debug Console ({status})</span>
         {consoleOutput.length > 0 && (
           <button
             type="button"
             onClick={clearConsole}
-            className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground"
+            className="p-1 rounded hover:bg-white/5 text-ide-muted hover:text-ide-foreground"
             title="Clear Debug Console"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -52,7 +52,7 @@ function DebugConsoleView() {
       </div>
       <div className="flex-1 overflow-y-auto space-y-0.5 font-mono text-xs">
         {consoleOutput.length === 0 ? (
-          <div className="text-muted-foreground">
+          <div className="text-ide-muted">
             {status === 'idle' || status === 'stopped'
               ? 'Not debugging. Launch a Node.js debug session from Run & Debug.'
               : 'Debug session active. Output and exceptions will appear here.'}
@@ -66,8 +66,8 @@ function DebugConsoleView() {
                 line.kind === 'stderr' || line.kind === 'exception'
                   ? 'text-red-400'
                   : line.kind === 'eval'
-                    ? 'text-[#00f0ff]'
-                    : 'text-zinc-200'
+                    ? 'text-ide-accent'
+                    : 'text-ide-foreground'
               )}
             >
               {line.text}
@@ -75,14 +75,14 @@ function DebugConsoleView() {
           ))
         )}
       </div>
-      <form onSubmit={(e) => void handleEval(e)} className="pt-1.5 mt-1.5 border-t border-border/60 flex gap-2 shrink-0">
-        <span className="text-[#00f0ff] font-mono">&gt;</span>
+      <form onSubmit={(e) => void handleEval(e)} className="pt-1.5 mt-1.5 border-t border-ide-border flex gap-2 shrink-0">
+        <span className="text-ide-accent font-mono">&gt;</span>
         <input
           type="text"
           placeholder={status === 'paused' || status === 'running' ? 'Evaluate expression...' : 'Start debugging to evaluate expressions'}
           value={expr}
           onChange={(e) => setExpr(e.target.value)}
-          className="flex-1 bg-transparent outline-none text-xs font-mono text-foreground"
+          className="flex-1 bg-transparent outline-none text-xs font-mono text-ide-foreground placeholder:text-ide-muted"
         />
       </form>
     </div>
@@ -102,18 +102,18 @@ export function BottomPanel() {
   ];
 
   return (
-    <div className="flex flex-col h-full bg-card overflow-hidden">
-      <div className="flex items-center justify-between h-9 border-b border-border pr-2">
+    <div className="flex flex-col h-full bg-ide-panel overflow-hidden">
+      <div className="flex items-center justify-between h-9 border-b border-ide-border pr-2">
         <div className="flex h-full">
           {tabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               className={cn(
-                'px-4 text-xs font-medium uppercase tracking-wider h-full border-t-2 transition-colors',
+                'px-4 text-[11px] font-semibold uppercase tracking-wider h-full border-t-2 transition-colors',
                 activeTab === tab.id
-                  ? 'border-t-primary text-foreground'
-                  : 'border-t-transparent text-muted-foreground hover:text-foreground'
+                  ? 'border-t-ide-accent text-ide-foreground'
+                  : 'border-t-transparent text-ide-muted hover:text-ide-foreground'
               )}
             >
               {tab.label}
@@ -126,7 +126,7 @@ export function BottomPanel() {
               const currentSize = useLayoutStore.getState().bottomPanelSize;
               useLayoutStore.getState().setBottomPanelSize(80); // Maximize
             }}
-            className="p-1 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="p-1 rounded-md text-ide-muted hover:bg-white/5 hover:text-ide-foreground"
             title="Maximize Panel Size"
           >
             <svg
@@ -145,7 +145,7 @@ export function BottomPanel() {
           </button>
           <button
             onClick={() => setBottomPanelOpen(false)}
-            className="p-1 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="p-1 rounded-md text-ide-muted hover:bg-white/5 hover:text-ide-foreground"
             title="Close Panel"
           >
             <X className="w-4 h-4" />
@@ -161,7 +161,7 @@ export function BottomPanel() {
       >
         {activeTab === 'terminal' && <TerminalPanel />}
         {activeTab === 'problems' && <ProblemsPanel />}
-        {activeTab === 'output' && <div className="text-muted-foreground">[IDE] Initialized</div>}
+        {activeTab === 'output' && <div className="text-ide-muted">[IDE] Initialized</div>}
         {activeTab === 'debug' && <DebugConsoleView />}
       </div>
     </div>

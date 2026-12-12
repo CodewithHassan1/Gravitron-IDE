@@ -196,7 +196,7 @@ export function TopNav() {
   };
 
   return (
-    <div className="h-12 border-b border-border bg-card flex items-center justify-between px-4 select-none shrink-0 relative z-40">
+    <div className="h-12 border-b border-ide-border bg-ide-panel flex items-center justify-between px-4 select-none shrink-0 relative z-40">
       <div className="flex items-center space-x-4 flex-1 min-w-0">
         <div className="flex items-center space-x-2 ml-1 shrink-0">
           <img
@@ -253,7 +253,7 @@ export function TopNav() {
           className={cn(
             'p-1.5 rounded transition-all flex items-center space-x-1.5',
             isAgentActive
-              ? 'bg-primary/15 text-primary border border-primary/30'
+              ? 'bg-ide-accent/12 text-ide-accent border border-ide-accent/30'
               : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'
           )}
           onClick={toggleAgentWorkspace}
@@ -361,7 +361,7 @@ export function TopNav() {
               className={cn(
                 'w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0',
                 isAuthenticated
-                  ? 'bg-[#0055ff]/20 text-[#00f0ff] border border-[#00f0ff]/30'
+                  ? 'bg-ide-accent/15 text-ide-accent border border-ide-accent/30'
                   : 'bg-muted text-muted-foreground border border-border'
               )}
             >
@@ -395,7 +395,7 @@ export function TopNav() {
                     className={cn(
                       'w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold shrink-0',
                       isAuthenticated
-                        ? 'bg-[#0055ff]/20 text-[#00f0ff] border border-[#00f0ff]/30'
+                        ? 'bg-ide-accent/15 text-ide-accent border border-ide-accent/30'
                         : 'bg-muted text-muted-foreground border border-border'
                     )}
                   >
@@ -468,7 +468,7 @@ export function TopNav() {
                     type="button"
                     role="menuitem"
                     onClick={handleSignIn}
-                    className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-[#00f0ff] hover:bg-[#00f0ff]/10 transition-colors text-left"
+                    className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-ide-accent hover:bg-ide-accent/10 transition-colors text-left"
                   >
                     <LogIn className="w-3.5 h-3.5" />
                     <span>Sign In to Gravitron</span>

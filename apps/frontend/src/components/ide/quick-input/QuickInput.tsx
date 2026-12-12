@@ -151,13 +151,13 @@ export function QuickInput() {
       onClick={handleBackdropClick}
     >
       <div
-        className="w-[600px] max-w-[90vw] bg-card border border-border rounded-lg shadow-2xl overflow-hidden flex flex-col"
+        className="w-[600px] max-w-[90vw] bg-ide-panel border border-ide-border rounded-card shadow-elevated overflow-hidden flex flex-col"
         role="document"
       >
-        <div className="relative flex items-center px-4 border-b border-border">
+        <div className="relative flex items-center px-4 border-b border-ide-border">
           <input
             ref={inputRef}
-            className="w-full h-12 bg-transparent text-foreground outline-none placeholder:text-muted-foreground pr-24"
+            className="w-full h-12 bg-transparent text-ide-foreground outline-none placeholder:text-ide-muted pr-24"
             placeholder="Type a command or search..."
             value={query}
             onChange={handleQueryChange}
@@ -172,10 +172,10 @@ export function QuickInput() {
           />
           <div className="absolute right-4 flex items-center gap-3">
             {isLoading && (
-              <div className="animate-spin rounded-full h-4 w-4 border-t-2 border-primary"></div>
+              <div className="animate-spin rounded-full h-4 w-4 border-t-2 border-ide-accent"></div>
             )}
             <button
-              className="text-xs text-muted-foreground hover:text-foreground"
+              className="text-xs text-ide-muted hover:text-ide-foreground"
               onClick={() => QuickInputSession.setOpen(false)}
             >
               Cancel
@@ -190,7 +190,7 @@ export function QuickInput() {
           id="quick-input-listbox"
         >
           {items.length === 0 && !isLoading && query && (
-            <div className="py-6 text-center text-sm text-muted-foreground">No results found.</div>
+            <div className="py-6 text-center text-sm text-ide-muted">No results found.</div>
           )}
 
           <div
@@ -217,7 +217,7 @@ export function QuickInput() {
                     <span key={`t-${i}`}>{item.label.substring(lastEnd, h.start)}</span>
                   );
                 labelNodes.push(
-                  <span key={`h-${i}`} className="text-primary font-bold">
+                  <span key={`h-${i}`} className="text-ide-accent font-bold">
                     {item.label.substring(h.start, h.end)}
                   </span>
                 );
@@ -238,7 +238,7 @@ export function QuickInput() {
                   }}
                   className={`
                     absolute top-0 left-0 w-full flex items-center px-4 py-2 cursor-pointer
-                    ${isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground hover:bg-muted'}
+                    ${isSelected ? 'bg-ide-accent/15 text-ide-foreground border-l-2 border-ide-accent' : 'text-ide-foreground hover:bg-white/5 border-l-2 border-transparent'}
                   `}
                   style={{
                     height: `${virtualItem.size}px`,

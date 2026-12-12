@@ -34,7 +34,7 @@ export const KeybindingRenderer: React.FC<ISettingRendererProps> = ({ value, onC
       onKeyDown={handleKeyDown}
       className={`w-full px-2 py-1 text-sm text-left border rounded transition-colors ${
         recording
-          ? 'bg-ide-accent/20 border-ide-accent text-ide-accent-foreground shadow-[0_0_0_2px_rgba(var(--ide-accent),0.3)]'
+          ? 'bg-ide-accent/20 border-ide-accent text-ide-accent-foreground shadow-[0_0_0_2px_rgb(var(--ide-accent)/0.3)]'
           : 'bg-ide-background border-ide-border text-ide-foreground hover:bg-ide-accent/10'
       }`}
     >

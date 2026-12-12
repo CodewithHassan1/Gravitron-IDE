@@ -5,6 +5,7 @@ import { registerRepositorySettings } from '../components/ide/settings/Repositor
 import { registerEditorSettings } from '../components/ide/settings/EditorSettingsSetup';
 import { registerGitSettings } from '../components/ide/settings/GitSettingsSetup';
 import { registerAISettings } from '../components/ide/settings/AISettingsSetup';
+import { registerPriority8Settings } from '../components/ide/settings/Priority8SettingsSetup';
 import { registerGitCommands } from '../components/ide/scm/SCMCommandsSetup';
 import { registerAICommands } from '../components/ide/ai/AICommandsSetup';
 import { GitDecorator } from '../services/scm/MonacoGitDecorator';
@@ -73,6 +74,7 @@ export async function bootstrapCore(onStage?: (stage: string) => void) {
   registerRepositorySettings();
   registerGitSettings();
   registerAISettings();
+registerPriority8Settings();
 
   onStage?.('Initializing Quick Input...');
   await delay();

@@ -77,10 +77,10 @@ export function EditorGroup({ group }: EditorGroupProps) {
   };
 
   return (
-    <div className="flex-1 flex flex-col min-w-0 min-h-0 border-r border-border last:border-r-0">
+    <div className="flex-1 flex flex-col min-w-0 min-h-0 border-r border-ide-border last:border-r-0">
       <EditorTabs group={group} />
       {activeTab && (
-        <div className="flex items-center justify-between border-b border-border/50 pr-2">
+        <div className="flex items-center justify-between border-b border-ide-border pr-2">
           <div className="min-w-0 flex-1">
             <Breadcrumbs path={activeTab.path} />
           </div>
@@ -90,7 +90,7 @@ export function EditorGroup({ group }: EditorGroupProps) {
               data-testid="markdown-preview-toggle"
               aria-pressed={markdownPreviewMode}
               onClick={() => setMarkdownPreviewMode((prev) => !prev)}
-              className="px-2 py-0.5 rounded text-[11px] font-medium border border-border bg-muted/60 hover:bg-muted text-foreground shrink-0"
+              className="px-2 py-0.5 rounded-pill text-[11px] font-medium border border-ide-border bg-white/5 hover:bg-white/10 text-ide-foreground shrink-0"
             >
               {markdownPreviewMode ? 'Edit Source' : 'Preview Markdown'}
             </button>

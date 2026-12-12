@@ -11,16 +11,16 @@ export function ExplorerEmptyState({
   if (type === 'loading') {
     return (
       <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-4">
-        <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
-        <h3 className="text-sm font-medium text-foreground">Loading workspace...</h3>
+        <Loader2 className="w-8 h-8 animate-spin text-ide-accent" />
+        <h3 className="text-sm font-medium text-ide-foreground">Loading workspace...</h3>
       </div>
     );
   }
   if (type === 'no-results') {
     return (
       <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-4">
-        <h3 className="text-sm font-medium text-foreground">No matches found</h3>
-        <p className="text-xs text-muted-foreground">Try adjusting your filter</p>
+        <h3 className="text-sm font-medium text-ide-foreground">No matches found</h3>
+        <p className="text-xs text-ide-muted">Try adjusting your filter</p>
       </div>
     );
   }
@@ -28,8 +28,8 @@ export function ExplorerEmptyState({
   if (type === 'empty-folder') {
     return (
       <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-4">
-        <h3 className="text-sm font-medium text-foreground">Folder is empty</h3>
-        <p className="text-xs text-muted-foreground">Right click to create files</p>
+        <h3 className="text-sm font-medium text-ide-foreground">Folder is empty</h3>
+        <p className="text-xs text-ide-muted">Right click to create files</p>
       </div>
     );
   }
@@ -37,8 +37,8 @@ export function ExplorerEmptyState({
   return (
     <div className="flex flex-col items-center justify-center h-full p-6 text-center space-y-6">
       <div className="space-y-2">
-        <h3 className="text-sm font-medium text-foreground">No Workspace Opened</h3>
-        <p className="text-xs text-muted-foreground">
+        <h3 className="text-sm font-medium text-ide-foreground">No Workspace Opened</h3>
+        <p className="text-xs text-ide-muted">
           Open a folder to start editing files, or clone a repository.
         </p>
       </div>

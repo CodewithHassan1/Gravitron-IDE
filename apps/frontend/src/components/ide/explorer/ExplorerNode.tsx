@@ -139,16 +139,16 @@ export const ExplorerNode = React.memo(
         style={{ ...style, paddingLeft: `${depth * 16 + 8}px` }}
         className={cn(
           'flex items-center h-[22px] cursor-pointer text-sm select-none border border-transparent outline-none group',
-          isSelected ? 'bg-accent text-accent-foreground' : 'hover:bg-muted text-muted-foreground',
-          isFocused && 'border-blue-500',
-          isOver && 'bg-blue-500/20 ring-1 ring-blue-500',
+          isSelected ? 'bg-ide-accent/15 text-ide-foreground' : 'hover:bg-white/5 text-ide-muted',
+          isFocused && 'border-ide-accent/60',
+          isOver && 'bg-ide-accent/20 ring-1 ring-ide-accent/50',
           isDragging && 'opacity-50'
         )}
         {...attributes}
         {...listeners}
       >
         <div
-          className="flex items-center w-4 h-4 mr-1 shrink-0 text-muted-foreground group-hover:text-foreground"
+          className="flex items-center w-4 h-4 mr-1 shrink-0 text-ide-muted group-hover:text-ide-foreground"
           onClick={handleClick}
         >
           {hasChildren ? (
@@ -182,7 +182,7 @@ export const ExplorerNode = React.memo(
               onKeyDown={handleKeyDown}
               onBlur={(e) => TreeController.commitRename(node.id, e.currentTarget.value)}
               onClick={(e) => e.stopPropagation()}
-              className="bg-background text-foreground text-sm border border-blue-500 outline-none w-full h-[20px] px-1"
+              className="bg-ide-background text-ide-foreground text-sm border border-ide-accent outline-none w-full h-[20px] px-1"
             />
           ) : isCreating ? (
             <input
@@ -191,7 +191,7 @@ export const ExplorerNode = React.memo(
               onKeyDown={handleKeyDown}
               onBlur={(e) => TreeController.commitCreate(e.currentTarget.value)}
               onClick={(e) => e.stopPropagation()}
-              className="bg-background text-foreground text-sm border border-blue-500 outline-none w-full h-[20px] px-1"
+              className="bg-ide-background text-ide-foreground text-sm border border-ide-accent outline-none w-full h-[20px] px-1"
             />
           ) : (
             <span className="truncate whitespace-nowrap text-xs select-none relative z-10 block pr-6">

@@ -68,7 +68,7 @@ export function ReplacePanel() {
   };
 
   return (
-    <div className="flex flex-col gap-1.5 px-4 pb-2 border-b border-border">
+    <div className="flex flex-col gap-1.5 px-4 pb-2 border-b border-ide-border">
       <div className="flex items-center gap-1.5">
         <input
           type="text"
@@ -78,7 +78,7 @@ export function ReplacePanel() {
             setReplace(e.target.value);
             setStatus(null);
           }}
-          className="flex-1 h-7 px-2 text-xs bg-background border border-border focus:outline-none focus:border-primary transition-colors text-foreground"
+          className="flex-1 h-7 px-2 text-xs bg-ide-background border border-ide-border rounded-control focus:outline-none focus:border-ide-accent transition-colors text-ide-foreground placeholder:text-ide-muted"
         />
         {!confirming ? (
           <button
@@ -86,7 +86,7 @@ export function ReplacePanel() {
             disabled={!query || uniqueFiles.length === 0 || busy}
             title="Replace All across matched files"
             onClick={() => setConfirming(true)}
-            className="h-7 px-2 rounded bg-muted hover:bg-muted/80 text-foreground disabled:opacity-40 inline-flex items-center gap-1 text-[11px]"
+            className="h-7 px-2 rounded-control bg-white/5 hover:bg-white/10 text-ide-foreground disabled:opacity-40 inline-flex items-center gap-1 text-[11px]"
           >
             <ReplaceAll className="w-3.5 h-3.5" />
           </button>
@@ -96,14 +96,14 @@ export function ReplacePanel() {
               type="button"
               disabled={busy}
               onClick={() => void handleReplaceAll()}
-              className="h-7 px-2 rounded bg-[#0055ff] text-white text-[11px]"
+              className="h-7 px-2 rounded-control bg-gt-accent-2 text-white text-[11px]"
             >
               {busy ? '...' : `Replace (${uniqueFiles.length})`}
             </button>
             <button
               type="button"
               onClick={() => setConfirming(false)}
-              className="h-7 px-1.5 text-[11px] text-muted-foreground"
+              className="h-7 px-1.5 text-[11px] text-ide-muted hover:text-ide-foreground"
             >
               Cancel
             </button>

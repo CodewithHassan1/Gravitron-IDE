@@ -79,10 +79,10 @@ export function EditorTab({ tab, groupId, isActive }: EditorTabProps) {
           onAuxClick={handleMiddleClick}
           onDoubleClick={handleDoubleClick}
           className={cn(
-            'group flex items-center h-full px-3 text-[13px] border-r border-border cursor-pointer shrink-0 select-none transition-colors relative min-w-[120px] max-w-[200px]',
+            'group flex items-center h-full px-3 text-[13px] border-r border-ide-border cursor-pointer shrink-0 select-none transition-colors relative min-w-[120px] max-w-[200px]',
             isActive
-              ? 'bg-background border-t-2 border-t-primary text-foreground'
-              : 'bg-card text-muted-foreground hover:bg-muted/50 border-t-2 border-t-transparent',
+              ? 'bg-ide-background border-t-2 border-t-ide-accent text-ide-foreground'
+              : 'bg-ide-panel text-ide-muted hover:bg-white/[0.04] border-t-2 border-t-transparent',
             tab.isPreview && 'italic'
           )}
           draggable
@@ -93,7 +93,7 @@ export function EditorTab({ tab, groupId, isActive }: EditorTabProps) {
         >
           {/* Icon always visible */}
           <span className="shrink-0 mr-1.5">
-            <File className="w-3.5 h-3.5 text-muted-foreground" />
+            <File className={cn('w-3.5 h-3.5', isActive ? 'text-ide-accent' : 'text-ide-muted')} />
           </span>
 
           {/* Title */}
@@ -103,13 +103,13 @@ export function EditorTab({ tab, groupId, isActive }: EditorTabProps) {
           <div className="relative ml-1.5 shrink-0 w-4 h-4 flex items-center justify-center">
             {tab.dirty ? (
               <>
-                <Circle className="w-2 h-2 fill-primary text-primary group-hover:opacity-0 absolute" />
+                <Circle className="w-2 h-2 fill-ide-accent text-ide-accent group-hover:opacity-0 absolute" />
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     closeFile(groupId, tab.id);
                   }}
-                  className="p-0.5 rounded-sm hover:bg-muted opacity-0 group-hover:opacity-100 absolute"
+                  className="p-0.5 rounded-sm hover:bg-white/10 opacity-0 group-hover:opacity-100 absolute"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -121,7 +121,7 @@ export function EditorTab({ tab, groupId, isActive }: EditorTabProps) {
                   closeFile(groupId, tab.id);
                 }}
                 className={cn(
-                  'p-0.5 rounded-sm hover:bg-muted absolute',
+                  'p-0.5 rounded-sm hover:bg-white/10 absolute',
                   !isPinned && 'opacity-0 group-hover:opacity-100'
                 )}
               >

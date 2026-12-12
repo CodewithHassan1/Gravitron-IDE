@@ -13,6 +13,8 @@ export interface DiscoveredSkillRecord {
   id: string;
   name: string;
   description: string;
+  category?: string;
+  version?: string;
   provenance: SkillProvenance;
   filePath: string;
   directory: string;
@@ -22,10 +24,105 @@ export interface DiscoveredSkillRecord {
   duplicateOf?: string;
   error?: string;
   bodyPreview?: string;
+  instructions?: string;
 }
 
 interface SkillsStateFile {
   disabledIds: string[];
+  enabledBuiltinIds?: string[];
+}
+
+interface BuiltinSkillDefinition {
+  slug: string;
+  name: string;
+  category: string;
+  version: string;
+  description: string;
+  instructions: string;
+}
+
+export const BUILTIN_SKILLS: BuiltinSkillDefinition[] = [
+  {
+    slug: 'code-review',
+    name: 'Code Review',
+    category: 'Quality',
+    version: '1.0.0',
+    description: 'Systematic review for correctness, edge cases, maintainability, and regressions.',
+    instructions:
+      'Review diffs for logic bugs, race conditions, error handling gaps, and unintended side effects. Cite exact file paths and line numbers.',
+  },
+  {
+    slug: 'debugging-assistant',
+    name: 'Debugging Assistant',
+    category: 'Debugging',
+    version: '1.0.0',
+    description: 'Reproduce root causes methodically before proposing minimal, verified fixes.',
+    instructions:
+      'Isolate the failing symptom, inspect logs and stack traces, verify hypotheses with targeted checks, and confirm the fix resolves the issue without regressions.',
+  },
+  {
+    slug: 'test-generation',
+    name: 'Test Generation',
+    category: 'Testing',
+    version: '1.0.0',
+    description: 'Write focused unit and integration tests covering happy paths and edge cases.',
+    instructions:
+      'Match the repository test runner and conventions. Test boundary conditions, failure modes, and regressions without mocking away the logic under test.',
+  },
+  {
+    slug: 'documentation-writer',
+    name: 'Documentation Writer',
+    category: 'Documentation',
+    version: '1.0.0',
+    description: 'Produce concise, accurate READMEs, API guides, and inline documentation.',
+    instructions:
+      'Document actual verified behavior, parameters, examples, and constraints. Keep prose clear and free of speculative claims.',
+  },
+  {
+    slug: 'refactoring-assistant',
+    name: 'Refactoring Assistant',
+    category: 'Refactoring',
+    version: '1.0.0',
+    description: 'Simplify complex code while preserving external behavior and public contracts.',
+    instructions:
+      'Make small, behavior-preserving improvements. Verify with existing typechecks and tests after each structural change.',
+  },
+  {
+    slug: 'security-review',
+    name: 'Security Review',
+    category: 'Security',
+    version: '1.0.0',
+    description: 'Audit input validation, auth boundaries, path traversal, and secret hygiene.',
+    instructions:
+      'Check for injection vectors, path traversal, broken access control, unsafe deserialization, and accidental secret exposure.',
+  },
+  {
+    slug: 'performance-analysis',
+    name: 'Performance Analysis',
+    category: 'Performance',
+    version: '1.0.0',
+    description: 'Identify hot paths, unnecessary allocations, N+1 queries, and render bottlenecks.',
+    instructions:
+      'Measure or trace concrete bottlenecks first. Prioritize algorithmic and I/O improvements over micro-optimizations.',
+  },
+  {
+    slug: 'project-onboarding',
+    name: 'Project Onboarding',
+    category: 'Architecture',
+    version: '1.0.0',
+    description: 'Map repository architecture, entry points, build scripts, and data flows.',
+    instructions:
+      'Inspect package manifests, entry points, and service boundaries to summarize how the codebase builds, runs, and is tested.',
+  },
+];
+
+function sanitizeSkillSlug(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return slug || `skill-${Date.now()}`;
 }
 
 export interface SkillsServiceOptions {
@@ -114,12 +211,17 @@ export class SkillsService implements IService, IIpcService {
     try {
       if (fs.existsSync(this.stateFilePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.stateFilePath, 'utf8'));
-        return { disabledIds: Array.isArray(parsed?.disabledIds) ? parsed.disabledIds : [] };
+        return {
+          disabledIds: Array.isArray(parsed?.disabledIds) ? parsed.disabledIds : [],
+          enabledBuiltinIds: Array.isArray(parsed?.enabledBuiltinIds)
+            ? parsed.enabledBuiltinIds
+            : [],
+        };
       }
     } catch {
       // ignore corrupt state
     }
-    return { disabledIds: [] };
+    return { disabledIds: [], enabledBuiltinIds: [] };
   }
 
   private saveState(state: SkillsStateFile): void {
@@ -226,6 +328,27 @@ export class SkillsService implements IService, IIpcService {
     return results;
   }
 
+  private getBuiltinSkills(enabledBuiltinIds: Set<string>): DiscoveredSkillRecord[] {
+    return BUILTIN_SKILLS.map((b) => {
+      const id = `builtin:${b.slug}`;
+      return {
+        id,
+        name: b.name,
+        description: b.description,
+        category: b.category,
+        version: b.version,
+        provenance: 'builtin',
+        filePath: `builtin://${b.slug}/SKILL.md`,
+        directory: `builtin://${b.slug}`,
+        enabled: enabledBuiltinIds.has(id),
+        valid: true,
+        trusted: true,
+        bodyPreview: b.instructions,
+        instructions: b.instructions,
+      };
+    });
+  }
+
   public async listSkills(workspacePath?: string): Promise<{
     skills: DiscoveredSkillRecord[];
     userSkillsDir: string;
@@ -233,7 +356,9 @@ export class SkillsService implements IService, IIpcService {
   }> {
     const state = this.loadState();
     const disabled = new Set(state.disabledIds);
+    const enabledBuiltins = new Set(state.enabledBuiltinIds || []);
 
+    const builtinSkills = this.getBuiltinSkills(enabledBuiltins);
     const userSkills = this.scanDirectory(this.userSkillsDir, 'user', true, disabled);
     let workspaceSkillsDir: string | null = null;
     let workspaceSkills: DiscoveredSkillRecord[] = [];
@@ -243,8 +368,8 @@ export class SkillsService implements IService, IIpcService {
       workspaceSkills = this.scanDirectory(workspaceSkillsDir, 'workspace', wsTrusted, disabled);
     }
 
-    // Precedence: trusted workspace skills take precedence over user skills; flag duplicates clearly
-    const all = [...workspaceSkills, ...userSkills];
+    // Precedence: trusted workspace skills > user skills > built-in skills; flag duplicates clearly
+    const all = [...workspaceSkills, ...userSkills, ...builtinSkills];
     const seenByName = new Map<string, string>();
     for (const skill of all) {
       if (!skill.valid) continue;
@@ -271,12 +396,90 @@ export class SkillsService implements IService, IIpcService {
     workspacePath?: string
   ): Promise<{ skills: DiscoveredSkillRecord[] }> {
     const state = this.loadState();
-    const set = new Set(state.disabledIds);
-    if (enabled) set.delete(id);
-    else set.add(id);
-    state.disabledIds = Array.from(set);
+    if (id.startsWith('builtin:')) {
+      const enabledSet = new Set(state.enabledBuiltinIds || []);
+      if (enabled) enabledSet.add(id);
+      else enabledSet.delete(id);
+      state.enabledBuiltinIds = Array.from(enabledSet);
+    } else {
+      const set = new Set(state.disabledIds);
+      if (enabled) set.delete(id);
+      else set.add(id);
+      state.disabledIds = Array.from(set);
+    }
     this.saveState(state);
     return { skills: (await this.listSkills(workspacePath)).skills };
+  }
+
+  public async saveCustomSkill(params: {
+    name: string;
+    description: string;
+    instructions: string;
+    slug?: string;
+    workspacePath?: string;
+  }): Promise<{ skillId: string; skills: DiscoveredSkillRecord[] }> {
+    const name = String(params.name || '').trim();
+    const description = String(params.description || '').trim();
+    const instructions = String(params.instructions || '').trim();
+    if (!name || !description) {
+      throw new Error('Skill name and description are required.');
+    }
+    const slug = sanitizeSkillSlug(params.slug || name);
+    const rootResolved = path.resolve(this.userSkillsDir);
+    const targetDir = path.resolve(rootResolved, slug);
+    if (!targetDir.startsWith(rootResolved + path.sep)) {
+      throw new Error('Invalid skill directory path.');
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    const markdown = `---\nname: ${name.replace(/\r?\n/g, ' ')}\ndescription: ${description.replace(/\r?\n/g, ' ')}\n---\n\n${instructions || 'Follow this skill carefully.'}\n`;
+    const tmpFile = path.join(targetDir, `SKILL.md.tmp.${Date.now()}`);
+    const finalFile = path.join(targetDir, 'SKILL.md');
+    fs.writeFileSync(tmpFile, markdown, 'utf8');
+    fs.renameSync(tmpFile, finalFile);
+    const list = await this.listSkills(params.workspacePath);
+    return { skillId: `user:${slug}`, skills: list.skills };
+  }
+
+  public async deleteCustomSkill(params: {
+    id: string;
+    workspacePath?: string;
+  }): Promise<{ skills: DiscoveredSkillRecord[] }> {
+    if (!params.id || !params.id.startsWith('user:')) {
+      throw new Error('Only custom user skills can be deleted.');
+    }
+    const slug = params.id.slice('user:'.length);
+    if (!slug || slug.includes('..') || slug.includes('/') || slug.includes('\\')) {
+      throw new Error('Invalid custom skill identifier.');
+    }
+    const rootResolved = path.resolve(this.userSkillsDir);
+    const targetDir = path.resolve(rootResolved, slug);
+    if (!targetDir.startsWith(rootResolved + path.sep)) {
+      throw new Error('Path traversal blocked.');
+    }
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
+    return { skills: (await this.listSkills(params.workspacePath)).skills };
+  }
+
+  public async importSkillMarkdown(params: {
+    markdown: string;
+    workspacePath?: string;
+  }): Promise<{ skillId: string; skills: DiscoveredSkillRecord[] }> {
+    const content = String(params.markdown || '');
+    if (Buffer.byteLength(content, 'utf8') > MAX_SKILL_FILE_BYTES) {
+      throw new Error('Imported SKILL.md exceeds 128 KB limit.');
+    }
+    const parsed = parseSkillFrontmatter(content);
+    if (parsed.error || !parsed.name || !parsed.description) {
+      throw new Error(parsed.error || 'Invalid SKILL.md frontmatter.');
+    }
+    return await this.saveCustomSkill({
+      name: parsed.name,
+      description: parsed.description,
+      instructions: parsed.body,
+      workspacePath: params.workspacePath,
+    });
   }
 
   /**
@@ -318,6 +521,26 @@ export class SkillsService implements IService, IIpcService {
         channel: Channels.Skills.GetActiveContextRequest,
         handler: async (p?: { workspacePath?: string }) =>
           await this.getActiveSkillsContext(p?.workspacePath),
+      },
+      {
+        channel: Channels.Skills.SaveCustomRequest,
+        handler: async (p: {
+          name: string;
+          description: string;
+          instructions: string;
+          slug?: string;
+          workspacePath?: string;
+        }) => await this.saveCustomSkill(p),
+      },
+      {
+        channel: Channels.Skills.DeleteCustomRequest,
+        handler: async (p: { id: string; workspacePath?: string }) =>
+          await this.deleteCustomSkill(p),
+      },
+      {
+        channel: Channels.Skills.ImportSkillRequest,
+        handler: async (p: { markdown: string; workspacePath?: string }) =>
+          await this.importSkillMarkdown(p),
       },
     ];
   }

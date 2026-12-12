@@ -8,8 +8,8 @@ export function Sidebar() {
   const view = ViewRegistry.get(activeActivity);
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-card h-full">
-      <div className="h-9 px-4 flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-foreground shrink-0 border-b border-border/50">
+    <div className="flex-1 flex flex-col overflow-hidden bg-ide-panel h-full">
+      <div className="h-9 px-4 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-ide-muted shrink-0 border-b border-ide-border">
         <span>{view ? view.title : 'SIDEBAR'}</span>
         {view && view.actions && (
           <div className="flex items-center space-x-1">

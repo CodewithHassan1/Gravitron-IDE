@@ -51,11 +51,52 @@ module.exports = {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        ide: {
+          background: 'rgb(var(--ide-background) / <alpha-value>)',
+          foreground: 'rgb(var(--ide-foreground) / <alpha-value>)',
+          panel: 'rgb(var(--ide-panel) / <alpha-value>)',
+          surface: 'rgb(var(--ide-surface) / <alpha-value>)',
+          border: 'rgb(var(--ide-border) / <alpha-value>)',
+          muted: 'rgb(var(--ide-muted) / <alpha-value>)',
+          diagnostics: 'rgb(var(--ide-diagnostics) / <alpha-value>)',
+          accent: {
+            DEFAULT: 'rgb(var(--ide-accent) / <alpha-value>)',
+            foreground: 'rgb(var(--ide-accent-foreground) / <alpha-value>)',
+          },
+        },
+        gt: {
+          bg: 'var(--gt-bg)',
+          surface: 'var(--gt-surface)',
+          elevated: 'var(--gt-surface-elevated)',
+          border: 'var(--gt-border)',
+          'border-strong': 'var(--gt-border-strong)',
+          accent: 'var(--gt-accent)',
+          'accent-2': 'var(--gt-accent-2)',
+        },
+      },
+      fontFamily: {
+        sans: ['var(--font-inter)', 'Inter', 'system-ui', 'sans-serif'],
+        mono: [
+          'var(--font-jetbrains)',
+          'JetBrains Mono',
+          'ui-monospace',
+          'SFMono-Regular',
+          'Menlo',
+          'monospace',
+        ],
       },
       borderRadius: {
         lg: 'var(--radius)',
         md: 'calc(var(--radius) - 2px)',
         sm: 'calc(var(--radius) - 4px)',
+        card: 'var(--gt-radius-card)',
+        control: 'var(--gt-radius-control)',
+        pill: 'var(--gt-radius-pill)',
+      },
+      boxShadow: {
+        card: 'var(--gt-shadow-card)',
+        elevated: 'var(--gt-shadow-elevated)',
+        glow: 'var(--gt-glow)',
       },
       keyframes: {
         'accordion-down': {

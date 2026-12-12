@@ -4,26 +4,75 @@
 
 @layer base {
   :root {
-    --background: 240 10% 3.9%;
+    --background: 240 33% 3%;
     --foreground: 0 0% 98%;
-    --card: 240 10% 3.9%;
+    --card: 240 14% 6.5%;
     --card-foreground: 0 0% 98%;
-    --popover: 240 10% 3.9%;
+    --popover: 240 14% 7%;
     --popover-foreground: 0 0% 98%;
-    --primary: 217.2 91.2% 59.8%;
-    --primary-foreground: 222.2 47.4% 11.2%;
-    --secondary: 240 3.7% 15.9%;
+    --primary: 184 100% 50%;
+    --primary-foreground: 240 40% 4%;
+    --secondary: 240 6% 14%;
     --secondary-foreground: 0 0% 98%;
-    --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
-    --accent: 240 3.7% 15.9%;
+    --muted: 240 6% 14%;
+    --muted-foreground: 240 5% 65%;
+    --accent: 240 6% 16%;
     --accent-foreground: 0 0% 98%;
-    --destructive: 0 62.8% 30.6%;
+    --destructive: 0 62.8% 36%;
     --destructive-foreground: 0 0% 98%;
-    --border: 240 3.7% 15.9%;
-    --input: 240 3.7% 15.9%;
-    --ring: 240 4.9% 83.9%;
-    --radius: 0.1rem;
+    --border: 240 6% 16%;
+    --input: 240 6% 16%;
+    --ring: 184 100% 50%;
+    --radius: 0.5rem;
+
+    /* Gravitron Priority 8 Shared Design System Tokens */
+    --gt-bg: #05050a;
+    --gt-surface: #111117;
+    --gt-surface-elevated: #16161d;
+    --gt-accent: #00f0ff;
+    --gt-accent-2: #0055ff;
+    --gt-border: rgba(255, 255, 255, 0.08);
+    --gt-border-strong: rgba(255, 255, 255, 0.14);
+    --gt-radius-card: 0.875rem;
+    --gt-radius-control: 0.5rem;
+    --gt-radius-pill: 9999px;
+
+    /* IDE surface tokens (space-separated RGB channels for alpha-aware Tailwind colors) */
+    --ide-background: 5 5 10;
+    --ide-foreground: 236 237 243;
+    --ide-panel: 17 17 23;
+    --ide-surface: 22 22 29;
+    --ide-border: 40 40 48;
+    --ide-accent: 0 240 255;
+    --ide-accent-foreground: 5 5 10;
+    --ide-muted: 148 150 160;
+    --ide-diagnostics: 255 92 92;
+
+    --gt-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --gt-shadow-elevated: 0 12px 32px -12px rgba(0, 0, 0, 0.72);
+    --gt-glow: 0 0 0 1px rgba(0, 240, 255, 0.28), 0 0 18px -4px rgba(0, 240, 255, 0.4);
+  }
+
+  .light {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 6%;
+    --card: 240 10% 98%;
+    --card-foreground: 240 10% 6%;
+    --border: 240 6% 88%;
+    --gt-bg: #fafafa;
+    --gt-surface: #ffffff;
+    --gt-surface-elevated: #f4f4f7;
+    --gt-border: rgba(0, 0, 0, 0.09);
+    --gt-border-strong: rgba(0, 0, 0, 0.16);
+    --ide-background: 250 250 250;
+    --ide-foreground: 20 20 26;
+    --ide-panel: 255 255 255;
+    --ide-surface: 244 244 247;
+    --ide-border: 224 224 230;
+    --ide-accent: 0 168 188;
+    --ide-accent-foreground: 255 255 255;
+    --ide-muted: 100 102 112;
+    --ide-diagnostics: 200 45 45;
   }
 }
 
@@ -32,8 +81,163 @@
     @apply border-border;
   }
   body {
-    @apply bg-background text-foreground font-sans;
+    @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "rlig" 1, "calt" 1;
+  }
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(0, 240, 255, 0.45);
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .gt-card {
+    background: var(--gt-surface);
+    border: 1px solid var(--gt-border);
+    border-radius: var(--gt-radius-card);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+
+  .gt-card:hover {
+    border-color: var(--gt-border-strong);
+  }
+
+  .gt-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.625rem;
+    border-radius: var(--gt-radius-pill);
+    border: 1px solid rgba(0, 240, 255, 0.22);
+    background: rgba(0, 240, 255, 0.08);
+    color: #a5f3fc;
+    font-weight: 500;
+  }
+
+  .gt-surface {
+    background: var(--gt-surface);
+    border-color: var(--gt-border);
+  }
+
+  .gt-input {
+    background: var(--gt-surface-elevated);
+    border: 1px solid var(--gt-border);
+    border-radius: var(--gt-radius-control);
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .gt-input:focus {
+    border-color: var(--gt-accent);
+    box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.16);
+  }
+
+  .gt-panel {
+    background: var(--gt-surface);
+    border: 1px solid var(--gt-border);
+    border-radius: var(--gt-radius-card);
+  }
+
+  .gt-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.625rem 0.875rem;
+    border-bottom: 1px solid var(--gt-border);
+  }
+
+  .gt-section-label {
+    font-size: 0.6875rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ide-muted);
+  }
+
+  .gt-divider {
+    height: 1px;
+    width: 100%;
+    background: var(--gt-border);
+  }
+
+  .gt-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.25rem;
+    height: 1.25rem;
+    padding: 0 0.3125rem;
+    border-radius: 0.375rem;
+    border: 1px solid var(--gt-border-strong);
+    background: var(--gt-surface-elevated);
+    color: var(--ide-muted);
+    font-family: var(--font-jetbrains), ui-monospace, monospace;
+    font-size: 0.6875rem;
+    line-height: 1;
+  }
+
+  .gt-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    height: 1.75rem;
+    width: 1.75rem;
+    border-radius: var(--gt-radius-control);
+    color: var(--ide-muted);
+    transition: color 150ms ease, background-color 150ms ease;
+  }
+
+  .gt-icon-btn:hover {
+    color: var(--ide-foreground);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .gt-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.0625rem 0.5rem;
+    border-radius: var(--gt-radius-pill);
+    border: 1px solid var(--gt-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--ide-muted);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .gt-badge-accent {
+    border-color: rgba(0, 240, 255, 0.28);
+    background: rgba(0, 240, 255, 0.1);
+    color: #7defff;
+  }
+
+  .gt-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    height: 1.75rem;
+    padding: 0 0.625rem;
+    border-radius: var(--gt-radius-control);
+    font-size: 0.75rem;
+    color: var(--ide-muted);
+    transition: color 150ms ease, background-color 150ms ease;
+  }
+
+  .gt-tab:hover {
+    color: var(--ide-foreground);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .gt-tab-active {
+    color: var(--ide-foreground);
+    background: rgba(0, 240, 255, 0.1);
+    box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.22);
   }
 }
 
@@ -44,4 +248,36 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+::selection {
+  background: rgba(0, 240, 255, 0.28);
+  color: #ffffff;
+}
+
+/* Shared thin scrollbar for IDE panels */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+  background-clip: padding-box;
+}
+
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
 }

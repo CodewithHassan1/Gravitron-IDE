@@ -38,7 +38,7 @@ export function SearchResults() {
               key={virtualItem.key}
               data-index={virtualItem.index}
               ref={virtualizer.measureElement}
-              className="absolute top-0 left-0 w-full flex flex-col justify-center px-4 hover:bg-muted/50 cursor-pointer"
+              className="absolute top-0 left-0 w-full flex flex-col justify-center px-4 hover:bg-white/5 cursor-pointer"
               style={{
                 height: `${virtualItem.size}px`,
                 transform: `translateY(${virtualItem.start}px)`,
@@ -49,14 +49,14 @@ export function SearchResults() {
                 }
               }}
             >
-              <div className="flex items-center text-xs text-foreground">
-                <FileText className="w-3 h-3 mr-2 opacity-70 flex-shrink-0" />
+              <div className="flex items-center text-xs text-ide-foreground">
+                <FileText className="w-3 h-3 mr-2 text-ide-accent flex-shrink-0" />
                 <span className="font-semibold truncate">{filename}</span>
-                <span className="ml-2 truncate text-muted-foreground opacity-60">
+                <span className="ml-2 truncate text-ide-muted">
                   {path}:{line}
                 </span>
               </div>
-              <div className="pl-5 text-xs text-muted-foreground truncate opacity-80">
+              <div className="pl-5 text-xs text-ide-muted truncate">
                 {preview}
               </div>
             </div>

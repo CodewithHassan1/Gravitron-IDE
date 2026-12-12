@@ -1,6 +1,7 @@
 import { ChildProcess, execFile, spawn } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 import {
@@ -10,6 +11,7 @@ import {
 
 export const EXTENSION_HOST_IMAGE = 'node:22-bookworm-slim';
 export const SUPPORTED_EXTENSION_API_VERSION = '1.0';
+export type ExtensionIsolationBackend = 'windows_appcontainer' | 'docker_isolated';
 export const ALLOWED_EXTENSION_PERMISSIONS = [
   'commands',
   'workspace:read',
@@ -40,14 +42,15 @@ export interface ExtensionCommandExecutionResult {
   notifications: ExtensionHostNotification[];
   logs: ExtensionHostLogEntry[];
   durationMs: number;
-  backend: 'docker_isolated';
+  backend: ExtensionIsolationBackend;
 }
 
 export interface ExtensionIsolationAvailability {
   available: boolean;
-  backend: 'docker_isolated';
+  backend: ExtensionIsolationBackend;
   image: string;
   dockerVersion?: string;
+  launcherPath?: string;
   reason?: string;
 }
 
@@ -56,6 +59,8 @@ export interface ExtensionHostLaunchOptions {
   extensionDir: string;
   mainRelativePath: string;
   permissions: ExtensionPermission[];
+  backend?: ExtensionIsolationBackend;
+  windowsLauncherPath?: string;
   networkApproved?: boolean;
   allowedDomains?: string[];
   onEgressFetch?: (req: EgressFetchRequest) => Promise<EgressFetchResult>;
@@ -88,9 +93,51 @@ const API_VERSION = process.env.GRAVITRON_API_VERSION || '1.0';
 const MAIN_REL = process.env.GRAVITRON_EXTENSION_MAIN || 'index.js';
 const PERMS = new Set((process.env.GRAVITRON_PERMISSIONS || '').split(',').filter(Boolean));
 const HAS_WORKSPACE = process.env.GRAVITRON_HAS_WORKSPACE === '1';
-const EXT_ROOT = '/ext';
-const WS_ROOT = '/workspace';
+const EXT_ROOT = process.env.GRAVITRON_EXT_ROOT || '/ext';
+const WS_ROOT = process.env.GRAVITRON_WS_ROOT || '/workspace';
 const MAX_READ_BYTES = 512 * 1024;
+const IS_WIN = process.platform === 'win32';
+
+function isWithinRoot(candidate, root) {
+  const c = IS_WIN ? candidate.toLowerCase() : candidate;
+  const r = IS_WIN ? root.toLowerCase() : root;
+  return c === r || c.startsWith(r + path.sep);
+}
+
+function assertNoSymlinkEscape(targetPath, rootDir) {
+  const rootAbs = path.resolve(rootDir);
+  const targetAbs = path.resolve(targetPath);
+  if (!isWithinRoot(targetAbs, rootAbs)) {
+    throw Object.assign(new Error('Path traversal outside authorized root is denied.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
+  }
+  if (!IS_WIN) {
+    const rootReal = fs.realpathSync(rootAbs);
+    const targetReal = fs.realpathSync(targetAbs);
+    if (!isWithinRoot(targetReal, rootReal)) {
+      throw Object.assign(new Error('Symlink escape outside authorized root is denied.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
+    }
+    return targetReal;
+  }
+  // On Windows AppContainer, ancestor directories above rootAbs (e.g. C:\\) are intentionally
+  // inaccessible to lstat. Walk relative segments inside rootAbs and verify every symlink target
+  // resolves strictly inside rootAbs.
+  const rel = path.relative(rootAbs, targetAbs);
+  const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = rootAbs;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      const linkTarget = fs.readlinkSync(cur);
+      const resolvedLink = path.resolve(path.dirname(cur), linkTarget);
+      if (!isWithinRoot(resolvedLink, rootAbs)) {
+        throw Object.assign(new Error('Symlink escape outside authorized root is denied.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
+      }
+      cur = resolvedLink;
+    }
+  }
+  return cur;
+}
 
 function sendFrame(obj) {
   try {
@@ -155,21 +202,17 @@ function safeResolveWorkspaceFile(relPath) {
     throw Object.assign(new Error('Invalid relative workspace file path.'), { code: 'INVALID_PATH' });
   }
   const normalized = relPath.replace(/\\\\/g, '/');
-  if (path.posix.isAbsolute(normalized)) {
+  if (path.posix.isAbsolute(normalized) || /^[a-zA-Z]:/.test(normalized)) {
     throw Object.assign(new Error('Workspace file path must be relative to the workspace root.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
   }
   const candidate = path.resolve(WS_ROOT, normalized);
-  const wsReal = fs.realpathSync(WS_ROOT);
-  if (candidate !== wsReal && !candidate.startsWith(wsReal + path.sep)) {
+  if (!isWithinRoot(candidate, path.resolve(WS_ROOT))) {
     throw Object.assign(new Error('Path traversal outside workspace root is denied.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
   }
   if (!fs.existsSync(candidate)) {
     throw Object.assign(new Error('Workspace file not found: ' + relPath), { code: 'ENOENT' });
   }
-  const realCandidate = fs.realpathSync(candidate);
-  if (realCandidate !== wsReal && !realCandidate.startsWith(wsReal + path.sep)) {
-    throw Object.assign(new Error('Symlink escape outside workspace root is denied.'), { code: 'PATH_OUTSIDE_WORKSPACE' });
-  }
+  const realCandidate = assertNoSymlinkEscape(candidate, WS_ROOT);
   const stat = fs.statSync(realCandidate);
   if (!stat.isFile()) {
     throw Object.assign(new Error('Target path is not a regular file: ' + relPath), { code: 'EISDIR' });
@@ -244,12 +287,18 @@ async function handleMessage(msg) {
   if (msg.type === 'activate') {
     try {
       const entryPath = path.resolve(EXT_ROOT, MAIN_REL);
-      const extReal = fs.realpathSync(EXT_ROOT);
-      const entryReal = fs.realpathSync(entryPath);
-      if (entryReal !== extReal && !entryReal.startsWith(extReal + path.sep)) {
-        throw new Error('Extension entrypoint escapes /ext boundary.');
+      const entryReal = assertNoSymlinkEscape(entryPath, EXT_ROOT);
+      if (IS_WIN) {
+        const Module = require('module');
+        const m = new Module(entryReal);
+        m.filename = entryReal;
+        m.paths = Module._nodeModulePaths(path.dirname(entryReal));
+        const source = fs.readFileSync(entryReal, 'utf8');
+        m._compile(source, entryReal);
+        extModule = m.exports;
+      } else {
+        extModule = require(entryReal);
       }
-      extModule = require(entryReal);
       if (!extModule || typeof extModule.activate !== 'function') {
         throw new Error('Extension entrypoint must export an activate(context) function.');
       }
@@ -370,8 +419,95 @@ function execFileAsync(
   });
 }
 
+export function resolveWindowsAppContainerLauncher(): string | null {
+  if (process.platform !== 'win32') return null;
+  const candidates: string[] = [];
+  if (process.env.GRAVITRON_EXT_SANDBOX_EXE) {
+    candidates.push(process.env.GRAVITRON_EXT_SANDBOX_EXE);
+  }
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'extension-sandbox', 'gravitron-ext-sandbox.exe'));
+  }
+  candidates.push(
+    path.resolve(__dirname, '../../resources/extension-sandbox/gravitron-ext-sandbox.exe'),
+    path.resolve(__dirname, '../../../resources/extension-sandbox/gravitron-ext-sandbox.exe'),
+    path.resolve(process.cwd(), 'resources/extension-sandbox/gravitron-ext-sandbox.exe'),
+    path.resolve(process.cwd(), 'apps/electron/resources/extension-sandbox/gravitron-ext-sandbox.exe')
+  );
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c) && fs.statSync(c).isFile()) {
+        return c;
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+export class WindowsAppContainerIsolationChecker implements DockerIsolationChecker {
+  constructor(private readonly launcherOverride?: string) {}
+
+  public async checkAvailability(): Promise<ExtensionIsolationAvailability> {
+    if (process.platform !== 'win32') {
+      return {
+        available: false,
+        backend: 'windows_appcontainer',
+        image: 'windows-appcontainer',
+        reason: 'Windows AppContainer isolation is only available on Windows.',
+      };
+    }
+    const launcher = this.launcherOverride || resolveWindowsAppContainerLauncher();
+    if (!launcher || !fs.existsSync(launcher)) {
+      return {
+        available: false,
+        backend: 'windows_appcontainer',
+        image: 'windows-appcontainer',
+        reason: 'Bundled Windows AppContainer sandbox launcher (gravitron-ext-sandbox.exe) was not found.',
+      };
+    }
+    try {
+      const res = await execFileAsync(launcher, ['--probe'], 5000);
+      const parsed = JSON.parse(res.stdout.trim() || '{}');
+      if (parsed?.ok) {
+        return {
+          available: true,
+          backend: 'windows_appcontainer',
+          image: 'windows-appcontainer',
+          launcherPath: launcher,
+        };
+      }
+      return {
+        available: false,
+        backend: 'windows_appcontainer',
+        image: 'windows-appcontainer',
+        launcherPath: launcher,
+        reason: parsed?.reason || 'Windows AppContainer probe returned ok=false.',
+      };
+    } catch (err: any) {
+      return {
+        available: false,
+        backend: 'windows_appcontainer',
+        image: 'windows-appcontainer',
+        launcherPath: launcher,
+        reason: err?.stderr?.trim() || err?.message || 'Windows AppContainer probe failed.',
+      };
+    }
+  }
+}
+
 export class DefaultDockerIsolationChecker implements DockerIsolationChecker {
   public async checkAvailability(): Promise<ExtensionIsolationAvailability> {
+    // On Windows, prefer the bundled zero-Docker Windows AppContainer sandbox first.
+    if (process.platform === 'win32' && process.env.GRAVITRON_FORCE_DOCKER_EXT_HOST !== '1') {
+      const winChecker = new WindowsAppContainerIsolationChecker();
+      const winStatus = await winChecker.checkAvailability();
+      if (winStatus.available) {
+        return winStatus;
+      }
+    }
+
     try {
       const info = await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], 5000);
       const dockerVersion = info.stdout.trim();
@@ -426,6 +562,8 @@ interface PendingRpc {
 export class IsolatedExtensionInstance {
   private proc: ChildProcess | null = null;
   private containerName: string;
+  private backend: ExtensionIsolationBackend;
+  private tempBootstrapDir: string | null = null;
   private pending = new Map<string, PendingRpc>();
   private stdoutBuf = '';
   private stderrBuf = '';
@@ -438,7 +576,15 @@ export class IsolatedExtensionInstance {
   constructor(private readonly options: ExtensionHostLaunchOptions) {
     const safeId = options.extensionId.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 32);
     const rand = crypto.randomBytes(4).toString('hex');
-    this.containerName = `gravitron-ext-${safeId}-${rand}`;
+    this.backend = options.backend || 'docker_isolated';
+    this.containerName =
+      this.backend === 'windows_appcontainer'
+        ? `Gravitron.Ext.${safeId.replace(/[^a-zA-Z0-9.-]/g, '')}.${rand}`
+        : `gravitron-ext-${safeId}-${rand}`;
+  }
+
+  public getBackend(): ExtensionIsolationBackend {
+    return this.backend;
   }
 
   public getContainerName(): string {
@@ -467,46 +613,8 @@ export class IsolatedExtensionInstance {
   }> {
     const extReal = fs.realpathSync(this.options.extensionDir);
     const networkEnabled = this.isNetworkEnabled();
-    const args: string[] = [
-      'run',
-      '--rm',
-      '-i',
-      '--name',
-      this.containerName,
-      '--user',
-      '1000:1000',
-      '--read-only',
-      '--tmpfs',
-      '/tmp:rw,noexec,nosuid,size=32m',
-      '--network',
-      'none',
-      '--cap-drop',
-      'ALL',
-      '--security-opt',
-      'no-new-privileges',
-      '--memory',
-      '256m',
-      '--cpus',
-      '0.5',
-      '--pids-limit',
-      '32',
-      '--workdir',
-      '/ext',
-      '-e',
-      `GRAVITRON_EXTENSION_ID=${this.options.extensionId}`,
-      '-e',
-      `GRAVITRON_API_VERSION=${SUPPORTED_EXTENSION_API_VERSION}`,
-      '-e',
-      `GRAVITRON_EXTENSION_MAIN=${this.options.mainRelativePath}`,
-      '-e',
-      `GRAVITRON_PERMISSIONS=${this.options.permissions.join(',')}`,
-      '-e',
-      `GRAVITRON_NETWORK_MODE=${networkEnabled ? 'egress_proxy_approved' : 'none'}`,
-      '-v',
-      `${extReal}:/ext:ro`,
-    ];
 
-    let hasWorkspace = false;
+    let wsReal: string | null = null;
     if (
       this.options.permissions.includes('workspace:read') &&
       this.options.workspacePath &&
@@ -514,23 +622,108 @@ export class IsolatedExtensionInstance {
     ) {
       const wsStat = fs.statSync(this.options.workspacePath);
       if (wsStat.isDirectory()) {
-        const wsReal = fs.realpathSync(this.options.workspacePath);
-        args.push('-v', `${wsReal}:/workspace:ro`);
-        hasWorkspace = true;
+        wsReal = fs.realpathSync(this.options.workspacePath);
       }
     }
-    args.push('-e', `GRAVITRON_HAS_WORKSPACE=${hasWorkspace ? '1' : '0'}`);
-    args.push(EXTENSION_HOST_IMAGE, 'node', '-e', CONTAINER_BOOTSTRAP_SCRIPT);
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       this.readyResolve = resolve;
       this.readyReject = reject;
     });
 
-    const proc = spawn('docker', args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    let proc: ChildProcess;
+    if (this.backend === 'windows_appcontainer') {
+      const launcher = this.options.windowsLauncherPath || resolveWindowsAppContainerLauncher();
+      if (!launcher || !fs.existsSync(launcher)) {
+        throw new Error(
+          'Windows AppContainer sandbox launcher (gravitron-ext-sandbox.exe) is missing; refusing unsandboxed execution.'
+        );
+      }
+      this.tempBootstrapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gravitron-ext-boot-'));
+      const bootFile = path.join(this.tempBootstrapDir, 'bootstrap.js');
+      fs.writeFileSync(bootFile, CONTAINER_BOOTSTRAP_SCRIPT, 'utf8');
+
+      const winArgs: string[] = [
+        '--profile',
+        this.containerName,
+        '--runtime',
+        process.execPath,
+        '--bootstrap',
+        bootFile,
+        '--ext-dir',
+        extReal,
+        '--ext-id',
+        this.options.extensionId,
+        '--api-version',
+        SUPPORTED_EXTENSION_API_VERSION,
+        '--main-rel',
+        this.options.mainRelativePath,
+        '--permissions',
+        this.options.permissions.join(','),
+        '--network-mode',
+        networkEnabled ? 'egress_proxy_approved' : 'none',
+        '--memory-mb',
+        '256',
+        '--max-pids',
+        '32',
+      ];
+      if (wsReal) {
+        winArgs.push('--ws-dir', wsReal);
+      }
+      proc = spawn(launcher, winArgs, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } else {
+      const args: string[] = [
+        'run',
+        '--rm',
+        '-i',
+        '--name',
+        this.containerName,
+        '--user',
+        '1000:1000',
+        '--read-only',
+        '--tmpfs',
+        '/tmp:rw,noexec,nosuid,size=32m',
+        '--network',
+        'none',
+        '--cap-drop',
+        'ALL',
+        '--security-opt',
+        'no-new-privileges',
+        '--memory',
+        '256m',
+        '--cpus',
+        '0.5',
+        '--pids-limit',
+        '32',
+        '--workdir',
+        '/ext',
+        '-e',
+        `GRAVITRON_EXTENSION_ID=${this.options.extensionId}`,
+        '-e',
+        `GRAVITRON_API_VERSION=${SUPPORTED_EXTENSION_API_VERSION}`,
+        '-e',
+        `GRAVITRON_EXTENSION_MAIN=${this.options.mainRelativePath}`,
+        '-e',
+        `GRAVITRON_PERMISSIONS=${this.options.permissions.join(',')}`,
+        '-e',
+        `GRAVITRON_NETWORK_MODE=${networkEnabled ? 'egress_proxy_approved' : 'none'}`,
+        '-v',
+        `${extReal}:/ext:ro`,
+      ];
+      if (wsReal) {
+        args.push('-v', `${wsReal}:/workspace:ro`);
+      }
+      args.push('-e', `GRAVITRON_HAS_WORKSPACE=${wsReal ? '1' : '0'}`);
+      args.push(EXTENSION_HOST_IMAGE, 'node', '-e', CONTAINER_BOOTSTRAP_SCRIPT);
+
+      proc = spawn('docker', args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    }
     this.proc = proc;
 
     proc.stdout?.on('data', (chunk: Buffer) => {
@@ -617,7 +810,7 @@ export class IsolatedExtensionInstance {
         notifications: [],
         logs: [],
         durationMs: Date.now() - started,
-        backend: 'docker_isolated',
+        backend: this.backend,
       };
     }
 
@@ -633,7 +826,7 @@ export class IsolatedExtensionInstance {
         notifications: Array.isArray(res?.notifications) ? res.notifications : [],
         logs: Array.isArray(res?.logs) ? res.logs : [],
         durationMs: Date.now() - started,
-        backend: 'docker_isolated',
+        backend: this.backend,
       };
     } catch (err: any) {
       const isTimeout = err?.code === 'ETIMEDOUT';
@@ -648,7 +841,7 @@ export class IsolatedExtensionInstance {
         notifications: [],
         logs: [],
         durationMs: Date.now() - started,
-        backend: 'docker_isolated',
+        backend: this.backend,
       };
     }
   }
@@ -669,18 +862,58 @@ export class IsolatedExtensionInstance {
   public async forceStop(): Promise<void> {
     this.disposed = true;
     this.failAllPending(new Error('Extension host stopped.'));
-    if (this.proc && this.proc.exitCode === null) {
+    const activeProc = this.proc;
+    this.proc = null;
+    if (activeProc && activeProc.exitCode === null) {
+      const exited = new Promise<void>((resolve) => {
+        activeProc.once('exit', () => resolve());
+      });
       try {
-        this.proc.kill();
+        // Close stdin first so Windows AppContainer child exits cleanly and launcher runs defer ACL cleanup
+        activeProc.stdin?.end();
       } catch {
         // ignore
       }
+      if (this.backend === 'windows_appcontainer') {
+        // Wait briefly for graceful exit + ACL cleanup, then force kill (Job Object kills process tree)
+        await Promise.race([
+          exited,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+        if (activeProc.exitCode === null) {
+          try {
+            activeProc.kill();
+          } catch {
+            // ignore
+          }
+          await Promise.race([
+            exited,
+            new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+          ]);
+        }
+      } else {
+        try {
+          activeProc.kill();
+        } catch {
+          // ignore
+        }
+      }
     }
-    this.proc = null;
-    try {
-      await execFileAsync('docker', ['rm', '-f', this.containerName], 5000);
-    } catch {
-      // Container may already be removed via --rm
+    if (this.backend === 'docker_isolated') {
+      try {
+        await execFileAsync('docker', ['rm', '-f', this.containerName], 5000);
+      } catch {
+        // Container may already be removed via --rm
+      }
+    }
+    if (this.tempBootstrapDir) {
+      const dir = this.tempBootstrapDir;
+      this.tempBootstrapDir = null;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
     }
   }
 

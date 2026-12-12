@@ -215,7 +215,7 @@ function HydratedLayoutManager() {
   };
 
   return (
-    <div className="flex h-full w-full bg-background text-foreground overflow-hidden">
+    <div className="flex h-full w-full bg-ide-background text-ide-foreground overflow-hidden">
       <ActivityBar />
 
       <ResizablePanelGroup direction="horizontal" className="h-full w-full">
@@ -223,18 +223,18 @@ function HydratedLayoutManager() {
           panelRef={sidebarRef}
           id="sidebar"
           defaultSize={initialSidebarSize}
-          minSize="12%"
+          minSize="17%"
           maxSize="30%"
           collapsible={true}
           collapsedSize={0}
           onResize={(size) => handleResize('sidebar', size, setSidebarSize)}
-          className="bg-card border-r border-border flex flex-col overflow-hidden"
+          className="bg-ide-panel border-r border-ide-border flex flex-col overflow-hidden"
         >
           <Sidebar />
         </ResizablePanel>
 
         <ResizableHandle
-          className="w-1 bg-border transition-colors cursor-col-resize z-10 hover:bg-primary"
+          className="w-1 bg-ide-border transition-colors cursor-col-resize z-10 hover:bg-ide-accent/60"
           onDoubleClick={handleSidebarDoubleClick}
           disableDoubleClick={true}
         />
@@ -256,7 +256,7 @@ function HydratedLayoutManager() {
             </ResizablePanel>
 
             <ResizableHandle
-              className="h-1 bg-border transition-colors cursor-row-resize z-10 hover:bg-primary"
+              className="h-1 bg-ide-border transition-colors cursor-row-resize z-10 hover:bg-ide-accent/60"
               onDoubleClick={handleBottomPanelDoubleClick}
               disableDoubleClick={true}
             />
@@ -270,7 +270,7 @@ function HydratedLayoutManager() {
               collapsible={true}
               collapsedSize={0}
               onResize={(size) => handleResize('bottom', size, setBottomPanelSize)}
-              className="bg-card border-t border-border overflow-hidden"
+              className="bg-ide-panel border-t border-ide-border overflow-hidden"
             >
               <BottomPanel />
             </ResizablePanel>
@@ -278,7 +278,7 @@ function HydratedLayoutManager() {
         </ResizablePanel>
 
         <ResizableHandle
-          className="w-1 bg-border transition-colors cursor-col-resize z-10 hover:bg-primary"
+          className="w-1 bg-ide-border transition-colors cursor-col-resize z-10 hover:bg-ide-accent/60"
           onDoubleClick={handleSecondarySidebarDoubleClick}
           disableDoubleClick={true}
         />
@@ -292,7 +292,7 @@ function HydratedLayoutManager() {
           collapsible={true}
           collapsedSize={0}
           onResize={(size) => handleResize('secondary', size, setSecondarySidebarSize)}
-          className="bg-card border-l border-border flex flex-col overflow-hidden"
+          className="bg-ide-panel border-l border-ide-border flex flex-col overflow-hidden"
         >
           <SecondarySidebar />
         </ResizablePanel>

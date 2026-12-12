@@ -34,10 +34,10 @@ export function SecondarySidebar() {
   const ActiveIcon = view?.icon || Bot;
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-[#0c0c0e] h-full border-l border-zinc-800/80">
+    <div className="flex-1 flex flex-col overflow-hidden bg-ide-background h-full border-l border-ide-border">
       {/* Compact Workspace View Switcher Strip so all Agent Workspace views are 1 click away */}
       {tabs.length > 1 && (
-        <div className="px-2 py-1.5 flex items-center justify-between gap-1 border-b border-zinc-800/80 bg-[#0a0a0d] shrink-0 select-none">
+        <div className="px-2 py-1.5 flex items-center justify-between gap-1 border-b border-ide-border bg-ide-panel shrink-0 select-none">
           <div className="flex flex-wrap items-center gap-0.5 min-w-0 flex-1">
             {tabs.map((tab) => {
               const Icon = tab.icon || Bot;
@@ -51,8 +51,8 @@ export function SecondarySidebar() {
                   className={cn(
                     'px-1.5 py-1 rounded-md text-[10px] font-medium flex items-center space-x-1 transition-colors shrink-0',
                     isActive
-                      ? 'bg-zinc-800 text-zinc-100 border border-zinc-700/70'
-                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+                      ? 'bg-ide-accent/12 text-ide-foreground border border-ide-accent/30'
+                      : 'text-ide-muted hover:text-ide-foreground hover:bg-white/5 border border-transparent'
                   )}
                 >
                   <Icon className="w-3 h-3 shrink-0" />
@@ -67,7 +67,7 @@ export function SecondarySidebar() {
               type="button"
               onClick={() => setSecondarySidebarOpen(false)}
               title="Close Secondary Side Bar"
-              className="p-1 rounded text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition-colors shrink-0"
+              className="p-1 rounded text-ide-muted hover:text-ide-foreground hover:bg-white/5 transition-colors shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -88,14 +88,14 @@ export function SecondarySidebar() {
 
       {/* Supporting Secondary diagnostic/specialist views */}
       {resolvedActivity !== 'ai-chat' && view && (
-        <div className="flex-1 flex flex-col overflow-hidden bg-[#0c0c0e] select-none">
-          <div className="h-9 px-3 flex items-center space-x-2 text-xs font-semibold text-zinc-200 shrink-0 border-b border-zinc-800/80 bg-[#0e0e11]">
-            <div className="p-1 rounded bg-primary/10 text-primary">
+        <div className="flex-1 flex flex-col overflow-hidden bg-ide-background select-none">
+          <div className="h-9 px-3 flex items-center space-x-2 text-xs font-semibold text-ide-foreground shrink-0 border-b border-ide-border bg-ide-panel">
+            <div className="p-1 rounded bg-ide-accent/10 text-ide-accent">
               <ActiveIcon className="w-3.5 h-3.5" />
             </div>
             <span className="uppercase tracking-wider text-[11px] font-bold">{view.title}</span>
           </div>
-          <div className="flex-1 overflow-y-auto relative bg-[#0c0c0e]">
+          <div className="flex-1 overflow-y-auto relative bg-ide-background custom-scrollbar">
             <view.component />
           </div>
         </div>

@@ -17,11 +17,11 @@ export function EmptyTerminal() {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center w-full h-full text-muted-foreground bg-background">
-      <TerminalIcon className="w-12 h-12 mb-4 opacity-50" />
+    <div className="flex flex-col items-center justify-center w-full h-full text-ide-muted bg-ide-panel">
+      <TerminalIcon className="w-12 h-12 mb-4 opacity-40" />
       <p className="text-sm mb-4">No terminals open</p>
       <button
-        className="flex items-center px-4 py-2 bg-primary/10 hover:bg-primary/20 text-primary rounded text-sm transition-colors"
+        className="flex items-center px-4 py-1.5 bg-ide-accent/10 hover:bg-ide-accent/20 text-ide-accent border border-ide-accent/30 rounded-pill text-sm transition-colors"
         onClick={handleNewTerminal}
       >
         <Plus className="w-4 h-4 mr-2" />

@@ -89,7 +89,7 @@ export function EditorTabs({ group }: EditorTabsProps) {
       ref={scrollContainerRef}
       role="tablist"
       aria-label="Editor tabs"
-      className="flex h-9 bg-card border-b border-border overflow-x-auto overflow-y-hidden custom-scrollbar relative"
+      className="flex h-9 bg-ide-panel border-b border-ide-border overflow-x-auto overflow-y-hidden custom-scrollbar relative"
       onWheel={handleWheel}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -99,7 +99,7 @@ export function EditorTabs({ group }: EditorTabsProps) {
         <React.Fragment key={tab.id}>
           {/* Drop Indicator before tab */}
           {dragOverIndex === idx && (
-            <div className="w-0.5 bg-primary h-full shrink-0 relative z-10" />
+            <div className="w-0.5 bg-ide-accent h-full shrink-0 relative z-10" />
           )}
 
           <div data-tab-id={tab.id} className="h-full flex shrink-0">
@@ -114,7 +114,7 @@ export function EditorTabs({ group }: EditorTabsProps) {
 
       {/* Drop Indicator at the end */}
       {dragOverIndex === group.tabs.length && (
-        <div className="w-0.5 bg-primary h-full shrink-0 relative z-10" />
+        <div className="w-0.5 bg-ide-accent h-full shrink-0 relative z-10" />
       )}
     </div>
   );

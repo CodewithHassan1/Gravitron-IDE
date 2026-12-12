@@ -6,6 +6,7 @@ export namespace UpdateProtocol {
     | 'checking'
     | 'available'
     | 'not_available'
+    | 'no_published_release'
     | 'downloading'
     | 'verifying'
     | 'ready'

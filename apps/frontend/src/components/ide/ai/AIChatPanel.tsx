@@ -62,6 +62,8 @@ import {
 import { useModelStore } from '../../../stores/useModelStore';
 import { modelManager } from '../../../services/models/ModelManager';
 import { useNotificationPreferencesStore } from '../../../stores/ide/notificationPreferencesStore';
+import { useIdePreferencesStore, playAgentSound } from '../../../stores/ide/idePreferencesStore';
+import { ArrowUp, ArrowDown, Send, Layers, Gauge } from 'lucide-react';
 
 const MODEL_FRIENDLY_NAMES: Record<string, string> = {
   'gemini-2.5-flash': 'Gemini 2.5 Flash',
@@ -177,7 +179,31 @@ export function AIChatPanel() {
     clearSideQuestions,
     deleteConversation,
     hydrateConversations,
+    queuedMessages,
+    enqueueMessage,
+    editQueuedMessage,
+    removeQueuedMessage,
+    moveQueuedMessage,
+    clearMessageQueue,
+    claimNextQueuedMessage,
+    markQueuedMessageStatus,
   } = useAgentStore();
+
+  const idePrefs = useIdePreferencesStore((s) => s.preferences);
+  const queueDeliveryMode = idePrefs.queueDeliveryMode;
+  const queueCombineMode = idePrefs.queueCombineMode;
+  const sendShortcut = idePrefs.sendShortcut;
+  const conversationDensity = idePrefs.conversationDensity;
+  const conversationWidth = idePrefs.conversationWidth;
+  const screenReaderMode = idePrefs.screenReaderMode;
+  const soundEnabled = idePrefs.soundEnabled;
+  const soundVolume = idePrefs.soundVolume;
+
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
+  const [srAnnouncement, setSrAnnouncement] = useState('');
+  const lastAutoDeliveredForAgentRef = useRef<string | null>(null);
 
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const toggleBottomPanel = useLayoutStore((s) => s.toggleBottomPanel);
@@ -207,6 +233,8 @@ export function AIChatPanel() {
         title: 'Agent Task Completed',
         message: fullTitle || 'Autonomous task completed.',
       });
+      if (soundEnabled) playAgentSound('complete', soundVolume);
+      setSrAnnouncement(`Agent task completed: ${fullTitle || 'Autonomous task'}`);
     } else if (state === AgentProtocol.AgentState.Failed) {
       const isAuthOrQuota = Boolean(lastError && /401|403|429|quota|auth|oauth|token/i.test(lastError));
       notif.notify({
@@ -215,6 +243,8 @@ export function AIChatPanel() {
         title: isAuthOrQuota ? 'Provider Auth or Quota Error' : 'Agent Task Failed',
         message: lastError || 'Task failed or was interrupted.',
       });
+      if (soundEnabled) playAgentSound('error', soundVolume);
+      setSrAnnouncement(`Agent task failed: ${lastError || 'Unknown error'}`);
     } else if (state === AgentProtocol.AgentState.AwaitingApproval) {
       notif.notify({
         eventKey: `agent-approval:${agentId}:${activeToolName || 'tool'}`,
@@ -222,8 +252,10 @@ export function AIChatPanel() {
         title: 'Approval Required',
         message: `Agent requires approval for ${activeToolName || 'a privileged tool'}.`,
       });
+      if (soundEnabled) playAgentSound('approval', soundVolume);
+      setSrAnnouncement(`Approval required for ${activeToolName || 'a privileged tool'}`);
     }
-  }, [agentId, state, lastError, activeToolName]);
+  }, [agentId, state, lastError, activeToolName, soundEnabled, soundVolume]);
 
   useEffect(() => {
     void syncActiveUser(authUserId);
@@ -568,6 +600,9 @@ export function AIChatPanel() {
         }
       }
       const convId = useAgentStore.getState().activeConversationId || crypto.randomUUID();
+      const prefs = useIdePreferencesStore.getState().preferences;
+      const effectiveOrchestratorModel = prefs.orchestratorModel || selectedModel;
+      const effectiveExecutorModel = prefs.executorModel || selectedModel;
       if (multiAgentMode) {
         await agentManager.startOrchestration({
           workspaceId: wsId,
@@ -575,7 +610,7 @@ export function AIChatPanel() {
           prompt,
           providerType: selectedProvider,
           providerConfig: {},
-          model: selectedModel,
+          model: effectiveOrchestratorModel,
           options: priorMessages.length > 0 ? { priorMessages } : undefined,
         });
       } else {
@@ -585,7 +620,7 @@ export function AIChatPanel() {
           prompt,
           selectedProvider,
           {},
-          selectedModel,
+          effectiveExecutorModel,
           priorMessages.length > 0 ? { priorMessages } : undefined
         );
       }
@@ -954,7 +989,7 @@ export function AIChatPanel() {
 
   const handleSubmitPrompt = () => {
     const trimmed = promptText.trim();
-    if (!trimmed || isRunning) return;
+    if (!trimmed) return;
     setPromptText('');
     setMentionQuery(null);
     setSlashQuery(null);
@@ -962,6 +997,11 @@ export function AIChatPanel() {
       composerRef.current.style.height = '44px';
     }
     if (trimmed.toLowerCase() === '/compact') {
+      if (isRunning) {
+        enqueueMessage(trimmed);
+        showToast('Queued /compact for after the current run.');
+        return;
+      }
       const summary = compactConversation(activeConversationId);
       showToast(
         summary
@@ -970,12 +1010,71 @@ export function AIChatPanel() {
       );
       return;
     }
+    // Priority 8 Phase 2: Never block typing/submitting while agent is running — queue safely.
+    if (isRunning) {
+      const rec = enqueueMessage(trimmed);
+      if (rec) {
+        const pendingCount = useAgentStore
+          .getState()
+          .queuedMessages.filter((q) => q.status === 'queued').length;
+        showToast(
+          queueDeliveryMode === 'auto'
+            ? `Queued follow-up (#${pendingCount}) — will send automatically when run finishes`
+            : `Queued follow-up (#${pendingCount}) — click Send Next when ready`
+        );
+        setSrAnnouncement(`Message queued, position ${pendingCount}`);
+      }
+      return;
+    }
     const promptWithCompactContext = compactedSummary
       ? `[Compacted Context]\n${compactedSummary.summaryText}\n\n[Continuation Request]\n${trimmed}`
       : trimmed;
     useAgentStore.getState().addUserMessage(trimmed);
     void handleStart(promptWithCompactContext);
   };
+
+  const deliverNextQueuedBatch = useCallback(
+    (combineAll: boolean) => {
+      const claimed = claimNextQueuedMessage(activeConversationId, combineAll);
+      if (!claimed) return;
+      const combinedText = claimed.content;
+      const claimedId = claimed.id;
+      const promptWithCompactContext = compactedSummary
+        ? `[Compacted Context]\n${compactedSummary.summaryText}\n\n[Continuation Request]\n${combinedText}`
+        : combinedText;
+      useAgentStore.getState().addUserMessage(combinedText);
+      void handleStart(promptWithCompactContext)
+        .then(() => {
+          markQueuedMessageStatus(claimedId, 'sent');
+        })
+        .catch(() => {
+          markQueuedMessageStatus(claimedId, 'failed');
+        });
+    },
+    [activeConversationId, claimNextQueuedMessage, compactedSummary, markQueuedMessageStatus]
+  );
+
+  // Auto-deliver queued follow-up messages strictly on Completed (never on Failed/Cancelled)
+  useEffect(() => {
+    if (queueDeliveryMode !== 'auto') return;
+    if (state !== AgentProtocol.AgentState.Completed) return;
+    const pending = queuedMessages.filter((q) => q.status === 'queued');
+    if (pending.length === 0) return;
+    const deliveryKey = `${agentId || 'idle'}:${pending[0].id}`;
+    if (lastAutoDeliveredForAgentRef.current === deliveryKey) return;
+    lastAutoDeliveredForAgentRef.current = deliveryKey;
+    const timer = setTimeout(() => {
+      deliverNextQueuedBatch(queueCombineMode === 'combined');
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [
+    state,
+    agentId,
+    queuedMessages,
+    queueDeliveryMode,
+    queueCombineMode,
+    deliverNextQueuedBatch,
+  ]);
 
   const handleAskSideQuestion = () => {
     const q = sideQuestionInput.trim();
@@ -1856,8 +1955,38 @@ export function AIChatPanel() {
         </div>
       )}
 
+      {/* Screen Reader Live Region (Phase 3 Accessibility) */}
+      {screenReaderMode && (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid="sr-live-region"
+          className="sr-only"
+        >
+          {srAnnouncement}
+        </div>
+      )}
+
       {/* Main Messages Stream Area */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 select-text">
+      <div
+        data-testid="chat-messages-stream"
+        data-density={conversationDensity}
+        data-width={conversationWidth}
+        className={cn(
+          'flex-1 overflow-y-auto px-4 select-text mx-auto w-full',
+          conversationDensity === 'compact'
+            ? 'py-2 space-y-2 text-[11px]'
+            : conversationDensity === 'detailed'
+              ? 'py-4 space-y-5 text-[13px]'
+              : 'py-3 space-y-4 text-xs',
+          conversationWidth === 'standard'
+            ? 'max-w-3xl'
+            : conversationWidth === 'wide'
+              ? 'max-w-5xl'
+              : 'max-w-none'
+        )}
+      >
         <WorkspaceTrustBanner workspaceId={activeWorkspaceId} agentId={agentId || undefined} />
         {showWelcome ? (
           <EmptyWelcomeState onSelectPrompt={(p) => handleStart(p, true)} />
@@ -2186,8 +2315,190 @@ export function AIChatPanel() {
       </div>
 
       {/* Floating Bottom Composer */}
-      <div className="p-3 bg-[#0c0c0e] shrink-0">
-        <div className="relative rounded-2xl border border-zinc-800 bg-[#161619] shadow-xl p-3 focus-within:border-zinc-700 transition-colors">
+      <div className="p-3 bg-[#0c0c0e] shrink-0 space-y-2">
+        {/* Phase 2: Agent Message Queue Tray */}
+        {queuedMessages.filter((q) => q.status !== 'sent').length > 0 && (
+          <div
+            data-testid="agent-message-queue-tray"
+            className="rounded-xl border border-cyan-500/25 bg-[#12141a] p-2.5 space-y-2 shadow-lg"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5 text-cyan-300 font-semibold">
+                <Layers className="w-3.5 h-3.5" />
+                <span>
+                  Queued Messages ({queuedMessages.filter((q) => q.status !== 'sent').length})
+                </span>
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/25">
+                  {queueDeliveryMode === 'auto'
+                    ? queueCombineMode === 'combined'
+                      ? 'Auto · Combine'
+                      : 'Auto · Sequential'
+                    : 'Manual'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {!isRunning &&
+                  queuedMessages.some((q) => q.status === 'queued' || q.status === 'failed') && (
+                    <button
+                      type="button"
+                      data-testid="queue-send-next-btn"
+                      onClick={() => deliverNextQueuedBatch(queueCombineMode === 'combined')}
+                      className="px-2 py-0.5 rounded-full bg-cyan-600 hover:bg-cyan-500 text-white text-[10px] font-medium flex items-center gap-1"
+                    >
+                      <Send className="w-2.5 h-2.5" />
+                      <span>{queueCombineMode === 'combined' ? 'Send All' : 'Send Next'}</span>
+                    </button>
+                  )}
+                {confirmClearQueue ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid="queue-clear-confirm-btn"
+                      onClick={() => {
+                        clearMessageQueue();
+                        setConfirmClearQueue(false);
+                      }}
+                      className="px-2 py-0.5 rounded-full bg-red-600 hover:bg-red-500 text-white text-[10px] font-medium"
+                    >
+                      Confirm Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearQueue(false)}
+                      className="px-1.5 py-0.5 rounded-full bg-zinc-800 text-zinc-300 text-[10px]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="queue-clear-btn"
+                    onClick={() => setConfirmClearQueue(true)}
+                    className="px-1.5 py-0.5 rounded-full text-zinc-400 hover:text-red-300 hover:bg-zinc-800 text-[10px]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+              {queuedMessages
+                .filter((q) => q.status !== 'sent')
+                .map((item, idx, visibleList) => (
+                  <div
+                    key={item.id}
+                    data-testid={`queued-message-item-${idx}`}
+                    className="rounded-lg border border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1.5 flex items-start justify-between gap-2 text-[11px]"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5 mb-0.5">
+                        <span className="font-mono text-[9px] text-zinc-500">#{idx + 1}</span>
+                        <span
+                          className={cn(
+                            'px-1.5 py-0.2 rounded-full text-[9px] font-medium border',
+                            item.status === 'sending'
+                              ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                              : item.status === 'failed'
+                                ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                                : 'bg-zinc-800 text-zinc-300 border-zinc-700'
+                          )}
+                        >
+                          {item.status === 'sending'
+                            ? 'Sending'
+                            : item.status === 'failed'
+                              ? 'Failed'
+                              : 'Queued'}
+                        </span>
+                      </div>
+                      {editingQueueId === item.id ? (
+                        <div className="flex items-center gap-1 mt-1">
+                          <input
+                            type="text"
+                            data-testid="queue-edit-input"
+                            value={editingQueueText}
+                            onChange={(e) => setEditingQueueText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                editQueuedMessage(item.id, editingQueueText);
+                                setEditingQueueId(null);
+                              } else if (e.key === 'Escape') {
+                                setEditingQueueId(null);
+                              }
+                            }}
+                            className="flex-1 px-2 py-0.5 rounded bg-zinc-950 border border-cyan-500/50 text-zinc-100 text-[11px] outline-none"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            data-testid="queue-edit-save-btn"
+                            onClick={() => {
+                              editQueuedMessage(item.id, editingQueueText);
+                              setEditingQueueId(null);
+                            }}
+                            className="px-2 py-0.5 rounded bg-cyan-600 text-white text-[10px]"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-zinc-200 whitespace-pre-wrap break-words line-clamp-2">
+                          {item.content}
+                        </p>
+                      )}
+                    </div>
+
+                    {item.status !== 'sending' && editingQueueId !== item.id && (
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveQueuedMessage(item.id, 'up')}
+                          title="Move up"
+                          className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === visibleList.length - 1}
+                          onClick={() => moveQueuedMessage(item.id, 'down')}
+                          title="Move down"
+                          className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`queue-edit-btn-${idx}`}
+                          onClick={() => {
+                            setEditingQueueId(item.id);
+                            setEditingQueueText(item.content);
+                          }}
+                          title="Edit queued message"
+                          className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`queue-remove-btn-${idx}`}
+                          onClick={() => removeQueuedMessage(item.id)}
+                          title="Remove queued message"
+                          className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-red-300"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+            </div>
+          </div>
+        )}
+
+        <div className="relative rounded-2xl border border-zinc-800 bg-[#161619] shadow-xl p-3 focus-within:border-cyan-500/40 transition-colors">
           {/* @ Workspace File Mention Autocomplete */}
           {mentionQuery !== null && mentionMatches.length > 0 && (
             <div className="absolute left-2 right-2 bottom-full mb-1.5 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl p-1 z-50 max-h-48 overflow-y-auto text-xs space-y-0.5">
@@ -2233,7 +2544,12 @@ export function AIChatPanel() {
             value={promptText}
             onChange={(e) => handleComposerChange(e.target.value, e.target.selectionStart ?? 0)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.nativeEvent.isComposing) return;
+              const isCtrlOrMetaEnter = e.key === 'Enter' && (e.ctrlKey || e.metaKey);
+              const isPlainEnter = e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+              const shouldSend =
+                sendShortcut === 'ctrl_enter' ? isCtrlOrMetaEnter : isPlainEnter;
+              if (shouldSend) {
                 e.preventDefault();
                 if (slashQuery !== null && slashMatches.length > 0) {
                   handleExecuteSlashAction(slashMatches[0]);
@@ -2246,9 +2562,13 @@ export function AIChatPanel() {
                 handleSubmitPrompt();
               }
             }}
-            placeholder="Ask anything, @ to mention files, / for actions..."
+            placeholder={
+              isRunning
+                ? `Agent is running — type to queue a follow-up (${sendShortcut === 'ctrl_enter' ? 'Ctrl+Enter' : 'Enter'})...`
+                : `Ask anything, @ to mention files, / for actions (${sendShortcut === 'ctrl_enter' ? 'Ctrl+Enter to send' : 'Enter to send'})...`
+            }
+            aria-label="Agent message composer"
             rows={1}
-            disabled={isRunning}
             className="w-full bg-transparent text-zinc-100 placeholder:text-zinc-500 text-xs focus:outline-none resize-none no-scrollbar min-h-[44px] max-h-[160px] leading-relaxed"
             id="agent-composer-textarea"
           />
@@ -2654,27 +2974,82 @@ export function AIChatPanel() {
               </button>
             </div>
 
-            {/* Circular Send / Cancel Button */}
-            {isRunning ? (
-              <button
-                type="button"
-                onClick={handleCancel}
-                className="w-7 h-7 rounded-full bg-red-600/90 hover:bg-red-600 text-white flex items-center justify-center transition-colors shadow-sm shrink-0"
-                title="Stop generation"
-              >
-                <Square className="w-3 h-3 fill-current" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!promptText.trim()}
-                onClick={handleSubmitPrompt}
-                className="w-7 h-7 rounded-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 flex items-center justify-center transition-colors border border-zinc-700/60 shrink-0"
-                title="Send message (Enter)"
-              >
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            )}
+            {/* Context & Quota Indicator Pill + Send / Queue / Stop Controls */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(() => {
+                const estTokens = Math.max(
+                  0,
+                  Math.round(
+                    displayMessages.reduce((sum, m) => sum + (m.content?.length || 0), 0) / 4
+                  )
+                );
+                const modelMeta = selectedCloudConn?.discoveredModelsMeta?.find(
+                  (m) => m.id === selectedModel
+                );
+                const ctxLimit = modelMeta?.inputTokenLimit || 0;
+                const ctxLabel =
+                  ctxLimit > 0
+                    ? `${(estTokens / 1000).toFixed(1)}k/${Math.round(ctxLimit / 1000)}k`
+                    : `${(estTokens / 1000).toFixed(1)}k tok`;
+                const quotaStatus =
+                  selectedProvider === 'local'
+                    ? 'Local'
+                    : selectedCloudConn?.status === 'connected'
+                      ? selectedCloudConn.usage?.quotaGroups?.length
+                        ? 'Live Quota'
+                        : 'Live API'
+                      : 'No quota';
+                return (
+                  <button
+                    type="button"
+                    data-testid="composer-context-quota-pill"
+                    onClick={() => handleOpenSettings('providers')}
+                    title={`Estimated context: ~${estTokens.toLocaleString()} tokens${ctxLimit ? ` of ${ctxLimit.toLocaleString()} limit` : ''}. Quota: ${quotaStatus}. Click for Models & Usage.`}
+                    className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-800 text-[10px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                  >
+                    <Gauge className="w-3 h-3 text-cyan-400/80" />
+                    <span className="font-mono">{ctxLabel}</span>
+                    <span className="text-zinc-600">·</span>
+                    <span>{quotaStatus}</span>
+                  </button>
+                );
+              })()}
+
+              {isRunning && promptText.trim() && (
+                <button
+                  type="button"
+                  data-testid="composer-queue-btn"
+                  onClick={handleSubmitPrompt}
+                  className="h-7 px-2.5 rounded-full bg-cyan-600 hover:bg-cyan-500 text-white text-[10px] font-semibold flex items-center gap-1 transition-colors shadow-sm shrink-0"
+                  title={`Queue follow-up message (${sendShortcut === 'ctrl_enter' ? 'Ctrl+Enter' : 'Enter'})`}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>Queue</span>
+                </button>
+              )}
+
+              {isRunning ? (
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="w-7 h-7 rounded-full bg-red-600/90 hover:bg-red-600 text-white flex items-center justify-center transition-colors shadow-sm shrink-0"
+                  title="Stop generation"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="composer-send-btn"
+                  disabled={!promptText.trim()}
+                  onClick={handleSubmitPrompt}
+                  className="w-7 h-7 rounded-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 flex items-center justify-center transition-colors border border-zinc-700/60 shrink-0"
+                  title={`Send message (${sendShortcut === 'ctrl_enter' ? 'Ctrl+Enter' : 'Enter'})`}
+                >
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

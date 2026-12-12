@@ -25,6 +25,7 @@ export interface EgressPolicyContext {
   extensionId: string;
   networkApproved: boolean;
   allowedDomains: string[];
+  deniedDomains?: string[];
   allowHttp?: boolean;
   allowLoopbackForTest?: boolean;
   timeoutMs?: number;
@@ -58,6 +59,14 @@ export function abortEgressForExtension(extensionId: string): number {
   set.clear();
   inFlightRequestsByExtension.delete(extensionId);
   return aborted;
+}
+
+export function abortAllEgressRequests(): number {
+  let total = 0;
+  for (const extId of Array.from(inFlightRequestsByExtension.keys())) {
+    total += abortEgressForExtension(extId);
+  }
+  return total;
 }
 
 function parseIpv4(ip: string): number[] | null {
@@ -229,6 +238,19 @@ export async function executeGuardedEgressFetch(
       ok: false,
       code: 'DIRECT_IP_DENIED',
       error: `Direct IP egress is denied (${hostname}). Only explicitly allowlisted hostnames are permitted.`,
+    };
+  }
+
+  // Global deny rules ALWAYS take precedence over allow rules
+  const normalizedDenylist = new Set(
+    (ctx.deniedDomains || []).map((d) => normalizeAllowedDomain(d)).filter((d): d is string => Boolean(d))
+  );
+  if (normalizedDenylist.has(hostname)) {
+    audit(hostname, 'denied', `Host "${hostname}" is explicitly blocked by global network deny policy`);
+    return {
+      ok: false,
+      code: 'DOMAIN_DENIED',
+      error: `Destination "${hostname}" is explicitly denied by global network policy.`,
     };
   }
 

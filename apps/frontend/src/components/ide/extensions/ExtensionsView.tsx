@@ -54,7 +54,7 @@ interface InstalledExtensionRecord {
   commands: ExtensionCommandContribution[];
   registeredCommands: string[];
   runtimeStatus: ExtensionRuntimeStatus;
-  backend: 'docker_isolated';
+  backend: 'docker_isolated' | 'windows_appcontainer';
   networkRequested?: boolean;
   networkApproved?: boolean;
   networkActive?: boolean;
@@ -67,7 +67,7 @@ interface InstalledExtensionRecord {
 
 interface HostStatus {
   available: boolean;
-  backend: 'docker_isolated';
+  backend: 'docker_isolated' | 'windows_appcontainer';
   image: string;
   apiVersion: string;
   dockerVersion?: string;
@@ -183,7 +183,11 @@ export function ExtensionsView() {
           notifications: Array.isArray(res?.notifications) ? res.notifications : [],
         });
         if (res?.ok) {
-          setNotice(`Command "${command}" succeeded in Docker host (${res.durationMs}ms).`);
+          const backendLabel =
+            res.backend === 'windows_appcontainer'
+              ? 'Windows AppContainer sandbox'
+              : 'Docker host';
+          setNotice(`Command "${command}" succeeded in ${backendLabel} (${res.durationMs}ms).`);
         } else {
           setError(`Command "${command}" failed: ${res?.error || 'Unknown error'}`);
         }
@@ -471,29 +475,67 @@ export function ExtensionsView() {
         <div
           data-testid="extension-host-status"
           className={cn(
-            'text-[11px] border rounded px-2 py-1.5 flex items-start gap-1.5',
+            'text-[11px] border rounded-xl px-2.5 py-2 flex items-start justify-between gap-2',
             hostStatus?.available
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
               : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
           )}
         >
-          {hostStatus?.available ? (
-            <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-          ) : (
-            <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-          )}
-          <div className="min-w-0">
-            <div className="font-medium">
-              {hostStatus?.available
-                ? `Docker Extension Host Ready (API v${hostStatus.apiVersion} · Docker ${hostStatus.dockerVersion || 'active'})`
-                : 'Docker Extension Host Unavailable (Fail-Closed)'}
-            </div>
-            <div className="text-[10px] opacity-80 truncate">
-              {hostStatus?.available
-                ? `Local store: ${extensionsDir || '~/.gravitron/extensions'} · No public marketplace`
-                : hostStatus?.reason || 'Docker isolation is required to run extensions; host execution is disabled.'}
+          <div className="flex items-start gap-2 min-w-0">
+            {hostStatus?.available ? (
+              <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            )}
+            <div className="min-w-0">
+              <div className="font-medium flex items-center gap-1.5 flex-wrap">
+                <span>
+                  {hostStatus?.available
+                    ? hostStatus.backend === 'windows_appcontainer'
+                      ? `Windows AppContainer Sandbox Ready (API v${hostStatus.apiVersion})`
+                      : `Docker Extension Host Ready (API v${hostStatus.apiVersion})`
+                    : 'Isolated Extension Host Unavailable'}
+                </span>
+                <span
+                  data-testid="extension-host-backend-pill"
+                  className={cn(
+                    'px-1.5 py-0.2 rounded-full text-[9px] border',
+                    hostStatus?.available
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                  )}
+                >
+                  {hostStatus?.available
+                    ? hostStatus.backend === 'windows_appcontainer'
+                      ? 'Windows-Native · No Docker'
+                      : 'Docker Isolated'
+                    : 'Fail-Closed'}
+                </span>
+              </div>
+              <div className="text-[10px] opacity-85 mt-0.5 leading-relaxed">
+                {hostStatus?.available
+                  ? hostStatus.backend === 'windows_appcontainer'
+                    ? `Local store: ${extensionsDir || '~/.gravitron/extensions'} · OS AppContainer + Job Object sandbox active (Docker optional)`
+                    : `Local store: ${extensionsDir || '~/.gravitron/extensions'} · Docker container sandbox active`
+                  : hostStatus?.reason &&
+                      !/failed to connect to the docker|npipe:|dockerDesktopLinuxEngine|pipe\/docker/i.test(
+                        hostStatus.reason
+                      )
+                    ? hostStatus.reason
+                    : 'No verified isolation backend is available. Unsandboxed host execution is intentionally disabled.'}
+              </div>
             </div>
           </div>
+          {!hostStatus?.available && (
+            <button
+              type="button"
+              data-testid="extension-host-retry-btn"
+              onClick={() => void refresh()}
+              className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-[10px] font-medium shrink-0"
+            >
+              Retry
+            </button>
+          )}
         </div>
       </div>
 
