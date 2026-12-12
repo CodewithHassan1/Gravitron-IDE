@@ -113,6 +113,51 @@ describe('useAgentStore', () => {
     expect(currentState.state).toBe(AgentProtocol.AgentState.Planning);
   });
 
+  it('keeps streamed response segments around command activity and appends file provenance to the final report', () => {
+    const store = useAgentStore.getState();
+    store.beginRun('C:/workspace');
+    const agentId = useAgentStore.getState().agentId!;
+    let sequence = 0;
+    const send = (type: AgentProtocol.AgentEventType, payload: any, timestamp = Date.now() + sequence) => {
+      sequence += 1;
+      useAgentStore.getState().processEvent({
+        eventId: `event-${sequence}`,
+        agentId,
+        workspaceId: 'C:/workspace',
+        sequence,
+        timestamp,
+        type,
+        payload,
+      });
+    };
+
+    send(AgentProtocol.AgentEventType.StreamEvent, { type: AgentProtocol.AgentEventType.StreamEvent, event: { type: 'text-delta', content: 'Inspecting.' } });
+    send(AgentProtocol.AgentEventType.StreamEvent, { type: AgentProtocol.AgentEventType.StreamEvent, event: { type: 'tool-call-complete', toolCall: { id: 'call-1', name: 'execute_command', arguments: { command: 'git status' } } } });
+    const now = Date.now();
+    send(AgentProtocol.AgentEventType.CommandExecutionUpdated, {
+      type: AgentProtocol.AgentEventType.CommandExecutionUpdated,
+      execution: {
+        commandId: 'command-1', agentId, workspaceId: 'C:/workspace', command: 'git status', description: 'Check status',
+        status: 'completed', startedAt: now, deadlineAt: now + 1000, configuredTimeoutMs: 1000, maxTimeoutMs: 1000,
+        canExtend: false, elapsedMs: 12, extensions: [], stdout: 'clean', exitCode: 0,
+      },
+    }, now + 2);
+    send(AgentProtocol.AgentEventType.FileAnalyzed, {
+      type: AgentProtocol.AgentEventType.FileAnalyzed, agentId, relativePath: 'src/app.ts', lineStart: 1, lineEnd: 4,
+    }, now + 3);
+    send(AgentProtocol.AgentEventType.StreamEvent, { type: AgentProtocol.AgentEventType.StreamEvent, event: { type: 'text-delta', content: 'Done.' } }, now + 4);
+    send(AgentProtocol.AgentEventType.StateChanged, {
+      type: AgentProtocol.AgentEventType.StateChanged, agentId, state: AgentProtocol.AgentState.Completed,
+    }, now + 5);
+
+    const messages = useAgentStore.getState().displayMessages;
+    expect(messages.filter((message) => message.role === 'assistant').map((message) => message.content)).toEqual([
+      'Inspecting.', 'Done.\n\nFiles analyzed:\n- src/app.ts — L1–L4',
+    ]);
+    expect(messages.find((message) => message.role === 'tool')?.content).toBe('Analyzed src/app.ts — L1–L4');
+    expect(useAgentStore.getState().commandExecutionOrder).toEqual(['command-1']);
+  });
+
   it('Test F - Multi-conversation history preserves, switches, pins, renames, and archives conversations', () => {
     const store = useAgentStore.getState();
 

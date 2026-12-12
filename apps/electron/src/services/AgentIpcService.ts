@@ -1358,9 +1358,10 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             throw new Error('workspaceId is required');
           }
           const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const sessionId = await this.validatePolicySession(workspacePath, payload.sessionId);
           const policy = this.executionPolicyService.getWorkspacePolicy(
             workspacePath,
-            payload.sessionId
+            sessionId
           );
           const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
             version: ProtocolVersion.V1,
@@ -1384,6 +1385,17 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             workspacePath,
             payload.trustState
           );
+          this.executionPolicyService.recordAuditEvent({
+            workspaceId: workspacePath,
+            toolName: 'workspace_trust_update',
+            category: 'file_read',
+            riskLevel: 'low',
+            resourceSummary: `Workspace trust set to ${updated.trustState}`,
+            workspaceTrust: updated.trustState,
+            decision: 'allow',
+            approvalSource: 'explicit_user_decision',
+            outcome: 'executed',
+          });
           const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
             version: ProtocolVersion.V1,
             requestId: ctx.requestId,
@@ -1429,12 +1441,26 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             throw new Error('workspaceId, category, and rule are required');
           }
           const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const sessionId = await this.validatePolicySession(workspacePath, payload.sessionId);
           const updated = this.executionPolicyService.setToolPermission(
             workspacePath,
             payload.category,
             payload.rule,
-            payload.sessionId
+            sessionId
           );
+          this.executionPolicyService.recordAuditEvent({
+            workspaceId: workspacePath,
+            sessionId,
+            toolName: 'permission_policy_update',
+            category: payload.category,
+            riskLevel: payload.category === 'file_delete' ? 'high' : 'medium',
+            resourceSummary: `${payload.category} permission set to ${payload.rule}`,
+            workspaceTrust: updated.trustState,
+            decision: payload.rule === 'deny' ? 'deny' : payload.rule === 'ask' ? 'ask' : 'allow',
+            approvalSource: 'explicit_user_decision',
+            approvalScope: payload.rule,
+            outcome: payload.rule === 'deny' ? 'denied' : 'executed',
+          });
           const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
             version: ProtocolVersion.V1,
             requestId: ctx.requestId,
@@ -1453,9 +1479,22 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
             throw new Error('workspaceId is required');
           }
           const workspacePath = await this.resolveWorkspacePathForPolicy(payload.workspaceId);
+          const sessionId = await this.validatePolicySession(workspacePath, payload.sessionId);
           const updated = this.executionPolicyService.revokeWorkspacePermissions(workspacePath, {
             revokeTrust: Boolean(payload.revokeTrust),
-            sessionId: payload.sessionId,
+            sessionId,
+          });
+          this.executionPolicyService.recordAuditEvent({
+            workspaceId: workspacePath,
+            sessionId,
+            toolName: 'permission_grants_revoked',
+            category: 'file_write',
+            riskLevel: 'medium',
+            resourceSummary: payload.revokeTrust ? 'Workspace trust and grants revoked' : 'Permission grants revoked',
+            workspaceTrust: updated.trustState,
+            decision: 'deny',
+            approvalSource: 'explicit_user_revocation',
+            outcome: 'denied',
           });
           const response: ResponseEnvelope<AgentProtocol.WorkspaceTrustPolicyRecord> = {
             version: ProtocolVersion.V1,
@@ -1716,6 +1755,31 @@ export class AgentIpcService implements IService, ILifecycleService, IIpcService
       }
     }
     return workspaceId;
+  }
+
+  private async validatePolicySession(
+    workspacePath: string,
+    sessionId?: string
+  ): Promise<string | undefined> {
+    if (sessionId === undefined) return undefined;
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200) {
+      throw new Error('Invalid agent session for permission policy request.');
+    }
+    const snapshot = this.runtime.getSnapshot(sessionId);
+    if (!snapshot?.workspaceId) {
+      throw new Error('Session-scoped permissions require a live agent session.');
+    }
+    const sessionWorkspacePath = await this.resolveWorkspacePathForPolicy(snapshot.workspaceId);
+    const requestedPolicy = this.executionPolicyService.getWorkspacePolicy(workspacePath);
+    const sessionPolicy = this.executionPolicyService.getWorkspacePolicy(sessionWorkspacePath);
+    if (
+      !requestedPolicy.pathValid ||
+      !sessionPolicy.pathValid ||
+      requestedPolicy.canonicalWorkspaceId !== sessionPolicy.canonicalWorkspaceId
+    ) {
+      throw new Error('Agent session does not belong to the requested canonical workspace.');
+    }
+    return sessionId;
   }
 
   private getCheckpointDir(): string {

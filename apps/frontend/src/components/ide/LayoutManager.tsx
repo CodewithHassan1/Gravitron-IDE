@@ -8,6 +8,7 @@ import { BottomPanel } from './BottomPanel';
 import { SecondarySidebar } from './SecondarySidebar';
 import type { PanelImperativeHandle, PanelSize } from 'react-resizable-panels';
 import { useEditorSync } from './useEditorSync';
+import { WorkspaceTrustDialog } from './WorkspaceTrustDialog';
 
 const clampSize = (value: number, min: number, max: number, fallback: number): number => {
   if (typeof value !== 'number' || Number.isNaN(value)) {
@@ -297,6 +298,7 @@ function HydratedLayoutManager() {
           <SecondarySidebar />
         </ResizablePanel>
       </ResizablePanelGroup>
+      <WorkspaceTrustDialog />
     </div>
   );
 }

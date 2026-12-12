@@ -15,6 +15,7 @@ interface ActiveCommandController {
   workspaceId: string;
   command: string;
   description: string;
+  workingDirectory?: string;
   sessionId?: string;
   startedAt: number;
   configuredTimeoutMs: number;
@@ -286,6 +287,7 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
   ): void {
     if (!controller.onUpdate) return;
     const previewLimit = 1200;
+    const eventOutputLimit = 100_000;
     const rawPreview = controller.stdout.trimEnd();
     const outputPreview =
       rawPreview.length > previewLimit ? rawPreview.slice(-previewLimit) : rawPreview;
@@ -296,6 +298,7 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
       workspaceId: controller.workspaceId,
       command: controller.command,
       description: controller.description,
+      workingDirectory: controller.workingDirectory,
       status: controller.status,
       startedAt: controller.startedAt,
       deadlineAt: controller.deadlineAt,
@@ -308,6 +311,9 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
       elapsedMs: Date.now() - controller.startedAt,
       warningLevel: controller.warningLevel,
       outputPreview: outputPreview || undefined,
+      stdout: controller.stdout.length > eventOutputLimit ? controller.stdout.slice(-eventOutputLimit) : controller.stdout,
+      stderr: controller.stderr.length > eventOutputLimit ? controller.stderr.slice(-eventOutputLimit) : controller.stderr,
+      outputTruncated: controller.stdout.length > eventOutputLimit || controller.stderr.length > eventOutputLimit,
       extensions: [...controller.extensions],
       ...extra,
     });
@@ -504,6 +510,7 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
       workspaceId: context.workspaceId,
       command,
       description,
+      workingDirectory: undefined,
       startedAt,
       configuredTimeoutMs: resolvedTimeout.effectiveTimeoutMs,
       deadlineAt: startedAt + resolvedTimeout.effectiveTimeoutMs,
@@ -588,6 +595,7 @@ export class AgentCapabilityBridgeImpl implements AgentProtocol.IAgentCapability
         }
         safeCwd = candidate;
       }
+      controller.workingDirectory = safeCwd || resolvedRoot || cwd;
 
       if (resolvedIsolationMode === 'docker_isolated') {
         if (!resolvedRoot) {

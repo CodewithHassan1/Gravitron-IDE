@@ -150,6 +150,33 @@ describe('ExecutionPolicyService & WorkspaceTrustPolicy', () => {
     expect(afterEnd.decision).toBe('ask');
   });
 
+  it('keeps network enabled shell commands on per-operation approval even in trusted workspaces', () => {
+    const svc = new ExecutionPolicyService(baseDir);
+    svc.setWorkspaceTrust(workspaceDir, 'trusted');
+    expect(() => svc.setToolPermission(workspaceDir, 'network_access', 'allow_workspace')).toThrow(/egress policy/i);
+    expect(() => svc.setToolPermission(workspaceDir, 'network_access', 'allow_session', 'sess-net')).toThrow(/egress policy/i);
+
+    const evaluation = svc.evaluateToolPermission({
+      workspacePath: workspaceDir,
+      sessionId: 'sess-net',
+      toolName: 'execute_command',
+      arguments: { command: 'curl https://example.com' },
+    });
+    expect(evaluation.category).toBe('network_access');
+    expect(evaluation.decision).toBe('ask');
+    expect(evaluation.allowedScopes).toEqual(['once', 'deny_once', 'deny_workspace']);
+
+    const approval = svc.applyApprovalDecision({
+      workspacePath: workspaceDir,
+      sessionId: 'sess-net',
+      category: 'network_access',
+      destructive: false,
+      approved: true,
+      scope: 'session',
+    });
+    expect(approval).toEqual({ effectiveApproved: true, appliedScope: 'once' });
+  });
+
   it('enforces explicit deny over policy_auto and prevents destructive ops from inheriting harmless grants', () => {
     const svc = new ExecutionPolicyService(baseDir);
     svc.setWorkspaceTrust(workspaceDir, 'trusted');

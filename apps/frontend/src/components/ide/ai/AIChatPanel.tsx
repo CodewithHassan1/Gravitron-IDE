@@ -14,6 +14,7 @@ import { useRouter } from 'next/navigation';
 import { CommandExecutionCard, formatDurationReadable } from './CommandExecutionCard';
 import { CheckpointDiffReviewCard } from './CheckpointDiffReviewCard';
 import { WorkspaceTrustBanner } from './WorkspaceTrustBanner';
+import { isWorkspaceTrustPending } from '../workspaceTrustGate';
 import { AgentSettingsView, AgentSettingsSection } from './AgentSettingsView';
 import {
   PanelLeft,
@@ -339,6 +340,11 @@ export function AIChatPanel() {
   } | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesStreamRef = useRef<HTMLDivElement>(null);
+  const followingLatestRef = useRef(true);
+  const manualScrollInputRef = useRef(false);
+  const jumpingToLatestRef = useRef(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
@@ -501,10 +507,12 @@ export function AIChatPanel() {
     });
   }, [agentManager, agentId, activeWorkspaceId, applySnapshot]);
 
-  // Auto-scroll when messages update
+  // Follow new activity only while the user is already at the bottom.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [displayMessages, state]);
+    if (!followingLatestRef.current) return;
+    messagesEndRef.current?.scrollIntoView({ behavior: state === AgentProtocol.AgentState.Completed ? 'smooth' : 'auto' });
+    setShowJumpToLatest(false);
+  }, [displayMessages, commandExecutions, specialistActivities, state]);
 
   // Close floating menus on click outside
   useEffect(() => {
@@ -544,6 +552,10 @@ export function AIChatPanel() {
 
   const handleStart = async (prompt: string, addUserMsg = false) => {
     const wsId = activeWorkspaceId || getResolvedWorkspaceId();
+    if (isWorkspaceTrustPending(wsId)) {
+      showToast('Choose a workspace trust option before starting an agent task.');
+      return;
+    }
     setErrorMessage(null);
 
     // Capture prior conversational turns before appending the current user prompt
@@ -1970,6 +1982,7 @@ export function AIChatPanel() {
 
       {/* Main Messages Stream Area */}
       <div
+        ref={messagesStreamRef}
         data-testid="chat-messages-stream"
         data-density={conversationDensity}
         data-width={conversationWidth}
@@ -1986,6 +1999,46 @@ export function AIChatPanel() {
               ? 'max-w-5xl'
               : 'max-w-none'
         )}
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
+          if (jumpingToLatestRef.current) {
+            if (atBottom) {
+              followingLatestRef.current = true;
+              jumpingToLatestRef.current = false;
+            }
+          } else if (manualScrollInputRef.current) {
+            followingLatestRef.current = atBottom;
+            manualScrollInputRef.current = false;
+          } else if (!atBottom) {
+            followingLatestRef.current = false;
+          }
+          setShowJumpToLatest(!followingLatestRef.current);
+        }}
+        onWheel={() => {
+          manualScrollInputRef.current = true;
+          requestAnimationFrame(() => {
+            const element = messagesStreamRef.current;
+            if (!element) return;
+            const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
+            followingLatestRef.current = atBottom;
+            manualScrollInputRef.current = false;
+            setShowJumpToLatest(!atBottom);
+          });
+        }}
+        onKeyDown={(event) => {
+          if (!['Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+          manualScrollInputRef.current = true;
+          requestAnimationFrame(() => {
+            const element = messagesStreamRef.current;
+            if (!element) return;
+            const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
+            followingLatestRef.current = atBottom;
+            manualScrollInputRef.current = false;
+            setShowJumpToLatest(!atBottom);
+          });
+        }}
+        style={{ overflowAnchor: 'none' }}
       >
         <WorkspaceTrustBanner workspaceId={activeWorkspaceId} agentId={agentId || undefined} />
         {showWelcome ? (
@@ -1994,42 +2047,45 @@ export function AIChatPanel() {
           <>
             {plan && plan.steps && plan.steps.length > 0 && <AgentPlanCard plan={plan} />}
 
-            {filteredMessages.map((msg, idx) => (
-              <div key={msg.id} data-message-id={msg.id}>
-                <MessageItem
-                  message={msg}
-                  onCopy={handleCopyMessage}
-                  isCopied={copiedId === msg.id}
-                  reaction={reactions[msg.id]}
-                  onReaction={(type) => handleToggleReaction(msg.id, type)}
-                  isActiveAssistant={
-                    isRunning && idx === filteredMessages.length - 1 && msg.role === 'assistant'
-                  }
-                  activeToolName={activeToolName}
+            {[...filteredMessages.map((message, index) => ({
+              kind: 'message' as const,
+              time: message.timestamp,
+              order: index,
+              message,
+              index,
+            })), ...commandExecutionOrder.flatMap((id, index) => {
+              const execution = commandExecutions[id];
+              return execution ? [{ kind: 'command' as const, time: execution.startedAt, order: 100000 + index, execution }] : [];
+            }), ...specialistActivities.map((activity, index) => ({
+              kind: 'specialist' as const,
+              time: activity.timestamp || 0,
+              order: 200000 + index,
+              activity,
+            }))]
+              .sort((a, b) => a.time - b.time || a.order - b.order)
+              .map((item) => item.kind === 'message' ? (
+                <div key={item.message.id} data-message-id={item.message.id}>
+                  <MessageItem
+                    message={item.message}
+                    onCopy={handleCopyMessage}
+                    isCopied={copiedId === item.message.id}
+                    reaction={reactions[item.message.id]}
+                    onReaction={(type) => handleToggleReaction(item.message.id, type)}
+                    isActiveAssistant={isRunning && item.index === filteredMessages.length - 1 && item.message.role === 'assistant'}
+                    activeToolName={activeToolName}
+                  />
+                </div>
+              ) : item.kind === 'command' ? (
+                <CommandExecutionCard
+                  key={item.execution.commandId}
+                  execution={item.execution}
+                  onExtend={handleExtendCommand}
+                  onCancel={handleCancelCommand}
                 />
-              </div>
-            ))}
+              ) : (
+                <SpecialistActivityList key={`${item.activity.specialistName}-${item.order}`} activities={[item.activity]} />
+              ))}
 
-            {specialistActivities.length > 0 && (
-              <SpecialistActivityList activities={specialistActivities} />
-            )}
-
-            {commandExecutionOrder.length > 0 && (
-              <div className="space-y-2">
-                {commandExecutionOrder.map((cmdId) => {
-                  const exec = commandExecutions[cmdId];
-                  if (!exec) return null;
-                  return (
-                    <CommandExecutionCard
-                      key={cmdId}
-                      execution={exec}
-                      onExtend={handleExtendCommand}
-                      onCancel={handleCancelCommand}
-                    />
-                  );
-                })}
-              </div>
-            )}
           </>
         )}
 
@@ -2311,6 +2367,28 @@ export function AIChatPanel() {
               </button>
             </div>
           )}
+        {showJumpToLatest && (
+          <button
+            type="button"
+            data-testid="jump-to-latest"
+            onClick={() => {
+              followingLatestRef.current = true;
+              manualScrollInputRef.current = false;
+              jumpingToLatestRef.current = true;
+              messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+              setShowJumpToLatest(false);
+              requestAnimationFrame(() => {
+                const element = messagesStreamRef.current;
+                if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 64) {
+                  jumpingToLatestRef.current = false;
+                  followingLatestRef.current = true;
+                  setShowJumpToLatest(false);
+                }
+              });
+            }}
+            className="sticky bottom-2 mx-auto block rounded-full border border-cyan-500/40 bg-zinc-900 px-3 py-1.5 text-[11px] font-medium text-cyan-200 shadow-lg hover:bg-zinc-800"
+          >Jump to latest</button>
+        )}
         <div ref={messagesEndRef} />
       </div>
 

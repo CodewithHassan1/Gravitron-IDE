@@ -77,6 +77,7 @@ export namespace AgentProtocol {
     RoutingDecisionMade = 'RoutingDecisionMade',
     InterAgentMessageSent = 'InterAgentMessageSent',
     CheckpointUpdated = 'CheckpointUpdated',
+    FileAnalyzed = 'FileAnalyzed',
   }
 
   export type CommandExecutionOutcome =
@@ -141,6 +142,7 @@ export namespace AgentProtocol {
     workspaceId: string;
     command: string;
     description: string;
+    workingDirectory?: string;
     status: 'running' | 'warning' | 'critical' | 'terminating' | CommandExecutionOutcome;
     startedAt: number;
     deadlineAt: number;
@@ -150,6 +152,9 @@ export namespace AgentProtocol {
     elapsedMs?: number;
     warningLevel?: 'none' | 'subtle' | 'critical';
     outputPreview?: string;
+    stdout?: string;
+    stderr?: string;
+    outputTruncated?: boolean;
     extensions: CommandTimeoutExtensionRecord[];
     terminationResult?: string;
     exitCode?: number;
@@ -272,6 +277,14 @@ export namespace AgentProtocol {
     plan: AgentPlan;
   }
 
+  export interface FileAnalyzedEvent {
+    type: AgentEventType.FileAnalyzed;
+    agentId: string;
+    relativePath: string;
+    lineStart: number;
+    lineEnd: number;
+  }
+
   export interface SpecialistDelegationPayload {
     type: AgentEventType.SpecialistDelegation;
     agentId: string;
@@ -281,6 +294,7 @@ export namespace AgentProtocol {
     summary?: string;
     evaluation?: 'accepted' | 'rejected' | 'pending';
     taskId?: string;
+    timestamp?: number;
   }
 
   export interface SnapshotRequest {
@@ -336,6 +350,7 @@ export namespace AgentProtocol {
     | StreamEventPayload
     | ToolApprovalRequestedEvent
     | PlanUpdatedEvent
+    | FileAnalyzedEvent
     | SpecialistDelegationPayload
     | CommandExecutionUpdatedEvent
     | OrchestrationUpdatedEvent
@@ -358,6 +373,7 @@ export namespace AgentProtocol {
     workspaceId: string;
     signal: AbortSignal;
     onCommandExecutionUpdate?: (execution: ActiveCommandExecutionSnapshot) => void;
+    onFileAnalyzed?: (file: { relativePath: string; lineStart: number; lineEnd: number }) => void;
     timeoutPolicy?: AgentTimeoutPolicy;
   }
 

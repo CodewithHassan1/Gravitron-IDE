@@ -670,6 +670,9 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
       // Default trust is untrusted
       const initial = await getPol.handler({ workspaceId: wsDir }, { requestId: 'p-1' } as any);
       expect(initial.payload.trustState).toBe('untrusted');
+      await expect(
+        getPol.handler({ workspaceId: wsDir, sessionId: 'renderer-forged-session' }, { requestId: 'p-1a' } as any)
+      ).rejects.toThrow(/live agent session/i);
 
       // Cannot grant allow_workspace while untrusted
       await expect(
@@ -686,11 +689,21 @@ describe('PHASE 8.3 Electron Main Process Delegation Exchange', () => {
       );
       expect(trusted.payload.trustState).toBe('trusted');
 
+      await expect(
+        setPerm.handler(
+          { workspaceId: wsDir, category: 'file_read', rule: 'allow_session', sessionId: 'renderer-forged-session' },
+          { requestId: 'p-3a' } as any
+        )
+      ).rejects.toThrow(/live agent session/i);
+
       const granted = await setPerm.handler(
         { workspaceId: wsDir, category: 'file_write', rule: 'allow_workspace' },
         { requestId: 'p-4' } as any
       );
       expect(granted.payload.permissions.file_write).toBe('allow_workspace');
+      const audit = await listAudit.handler({ workspaceId: wsDir }, { requestId: 'p-4a' } as any);
+      expect(audit.payload.some((entry: any) => entry.toolName === 'workspace_trust_update')).toBe(true);
+      expect(audit.payload.some((entry: any) => entry.toolName === 'permission_policy_update')).toBe(true);
 
       // Forged ApproveToolRequest with no matching pending approval must reject
       await expect(

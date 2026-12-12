@@ -524,7 +524,7 @@ export class ExecutionPolicyService {
     > = {};
     if (sessMap) {
       for (const [cat, grant] of sessMap.entries()) {
-        if (grant === 'allow_session') {
+        if (grant === 'allow_session' && cat !== 'network_access') {
           activeSessionGrants[cat] = 'allow_session';
         }
       }
@@ -549,7 +549,12 @@ export class ExecutionPolicyService {
       trustState: stored.trustState,
       isolationMode: stored.isolationMode || 'local_host_unsandboxed',
       updatedAt: stored.updatedAt,
-      permissions: { ...stored.permissions },
+      permissions: {
+        ...stored.permissions,
+        ...(stored.permissions.network_access === 'allow_workspace'
+          ? { network_access: 'ask' as const }
+          : {}),
+      },
       sessionGrants: Object.keys(activeSessionGrants).length > 0 ? activeSessionGrants : undefined,
       pathValid: true,
     };
@@ -646,6 +651,9 @@ export class ExecutionPolicyService {
       if (category === 'file_delete') {
         throw new Error('Destructive operations cannot receive broad session grants.');
       }
+      if (category === 'network_access') {
+        throw new Error('Network access cannot receive broad session grants without an execution-bound egress policy.');
+      }
       if (current.permissions[category] === 'deny') {
         throw new Error(`Category '${category}' is explicitly denied for this workspace.`);
       }
@@ -666,6 +674,10 @@ export class ExecutionPolicyService {
       throw new Error(
         'Destructive / file deletion operations cannot be persistently auto-allowed for a workspace.'
       );
+    }
+
+    if (category === 'network_access' && rule === 'allow_workspace') {
+      throw new Error('Network access cannot be persistently allowed without an execution-bound egress policy. Use per-operation approval or deny.');
     }
 
     if (rule === 'allow_workspace' && current.trustState !== 'trusted') {
@@ -751,6 +763,10 @@ export class ExecutionPolicyService {
         return { effectiveApproved: false, appliedScope: 'deny_workspace' };
       }
       return { effectiveApproved: false, appliedScope: 'deny_once' };
+    }
+
+    if (category === 'network_access' && requestedScope !== 'once') {
+      return { effectiveApproved: true, appliedScope: 'once' };
     }
 
     const policy = this.getWorkspacePolicy(workspacePath, sessionId);
@@ -940,6 +956,22 @@ export class ExecutionPolicyService {
         allowedScopes: [],
         resourceSummary: classified.resourceSummary,
         destructive: classified.destructive,
+      };
+    }
+
+    if (classified.category === 'network_access') {
+      return {
+        decision: 'ask',
+        category: classified.category,
+        riskLevel: classified.riskLevel,
+        workspaceTrust: policy.trustState,
+        canonicalWorkspaceId: resolved.canonicalWorkspaceId,
+        approvalSource: 'manual_required',
+        reason: 'Network operations require per-operation approval because shell egress is not covered by the extension EgressGuard.',
+        executionEnvironment: classified.executionEnvironment,
+        allowedScopes: ['once', 'deny_once', 'deny_workspace'],
+        resourceSummary: classified.resourceSummary,
+        destructive: false,
       };
     }
 

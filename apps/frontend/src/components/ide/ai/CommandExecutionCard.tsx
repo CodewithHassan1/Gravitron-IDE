@@ -67,7 +67,7 @@ export const CommandExecutionCard = React.memo(function CommandExecutionCard({
 }: CommandExecutionCardProps) {
   const active = isExecutionActive(execution.status);
   const [now, setNow] = useState<number>(() => Date.now());
-  const [outputOpen, setOutputOpen] = useState<boolean>(active);
+  const [outputOpen, setOutputOpen] = useState<boolean>(false);
   const [isExtending, setIsExtending] = useState<boolean>(false);
 
   useEffect(() => {
@@ -192,6 +192,12 @@ export const CommandExecutionCard = React.memo(function CommandExecutionCard({
         </span>
       </div>
 
+      {execution.workingDirectory && (
+        <div className="px-3 py-1 text-[10px] text-zinc-500 font-mono bg-zinc-950/30 border-t border-zinc-800/50 truncate" title={execution.workingDirectory}>
+          {execution.workingDirectory}
+        </div>
+      )}
+
       {/* Slim Timeout Progress Bar */}
       <div className="h-1 bg-zinc-800/90 w-full">
         <div
@@ -314,25 +320,40 @@ export const CommandExecutionCard = React.memo(function CommandExecutionCard({
       )}
 
       {/* Collapsible Live Output Preview */}
-      {execution.outputPreview && (
-        <div className="border-t border-zinc-800/60">
+      <div className="border-t border-zinc-800/60">
           <button
             type="button"
             onClick={() => setOutputOpen(!outputOpen)}
             className="w-full px-3 py-1 flex items-center justify-between text-[10px] text-zinc-400 hover:bg-zinc-800/30 transition-colors"
           >
-            <span>Output</span>
+            <span>Output{execution.exitCode !== undefined ? ` · exit ${execution.exitCode}` : ''}{execution.elapsedMs !== undefined ? ` · ${formatDurationReadable(execution.elapsedMs)}` : ''}</span>
             <ChevronRight
               className={cn('w-3 h-3 transition-transform', outputOpen && 'rotate-90')}
             />
           </button>
           {outputOpen && (
-            <pre className="px-3 pb-2 pt-1 text-[10px] font-mono text-zinc-300 bg-zinc-950/70 max-h-40 overflow-auto whitespace-pre-wrap break-words">
-              {stripAnsi(execution.outputPreview)}
-            </pre>
+            <div className="max-h-64 overflow-auto bg-zinc-950/70">
+              {execution.stdout || execution.outputPreview ? (
+                <section>
+                  <div className="px-3 pt-2 text-[9px] uppercase tracking-wide text-zinc-500">Terminal output (PTY stream)</div>
+                  <pre className="px-3 pb-2 pt-1 text-[10px] font-mono text-zinc-300 whitespace-pre-wrap break-words">{stripAnsi(execution.stdout ?? execution.outputPreview ?? '')}</pre>
+                </section>
+              ) : null}
+              {execution.stderr ? (
+                <section className="border-t border-red-900/40">
+                  <div className="px-3 pt-2 text-[9px] uppercase tracking-wide text-red-400">Standard error</div>
+                  <pre className="px-3 pb-2 pt-1 text-[10px] font-mono text-red-200 whitespace-pre-wrap break-words">{stripAnsi(execution.stderr)}</pre>
+                </section>
+              ) : null}
+              {!execution.stdout && !execution.outputPreview && !execution.stderr && (
+                <div className="px-3 py-3 text-[10px] text-zinc-500 italic">No output was produced.</div>
+              )}
+              {execution.outputTruncated && (
+                <div className="px-3 py-2 border-t border-amber-800/50 text-[10px] text-amber-300">Output exceeded the renderer limit. Showing only the last 100,000 characters per stream.</div>
+              )}
+            </div>
           )}
-        </div>
-      )}
+      </div>
     </div>
   );
 });

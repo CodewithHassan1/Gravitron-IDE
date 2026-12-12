@@ -372,6 +372,22 @@ function applyEventToSnapshotState(
       if (payload.state !== AgentProtocol.AgentState.AwaitingApproval) {
         updates.pendingApproval = null;
       }
+      if (payload.state === AgentProtocol.AgentState.Completed) {
+        const analyzed = target.displayMessages.filter(
+          (message) => message.role === 'tool' && message.content.startsWith('Analyzed ')
+        );
+        if (analyzed.length > 0) {
+          const section = `\n\nFiles analyzed:\n${analyzed.map((message) => `- ${message.content.slice('Analyzed '.length)}`).join('\n')}`;
+          const messages = [...target.displayMessages];
+          const lastAssistantIndex = messages.map((message) => message.role).lastIndexOf('assistant');
+          if (lastAssistantIndex >= 0 && !messages[lastAssistantIndex].content.includes('Files analyzed:')) {
+            messages[lastAssistantIndex] = { ...messages[lastAssistantIndex], content: messages[lastAssistantIndex].content + section };
+          } else if (lastAssistantIndex < 0) {
+            messages.push({ id: generateId(), role: 'assistant', content: section.trim(), timestamp: event.timestamp, toolCalls: [] });
+          }
+          updates.displayMessages = messages;
+        }
+      }
       if (
         payload.state !== AgentProtocol.AgentState.ExecutingTool &&
         payload.state !== AgentProtocol.AgentState.ToolCallPending
@@ -401,6 +417,19 @@ function applyEventToSnapshotState(
         if (isNew) {
           updates.commandExecutionOrder = [...target.commandExecutionOrder, exec.commandId];
         }
+      }
+      break;
+    }
+
+    case AgentProtocol.AgentEventType.FileAnalyzed: {
+      const payload = event.payload as AgentProtocol.FileAnalyzedEvent;
+      if (payload.relativePath && payload.lineStart > 0 && payload.lineEnd >= payload.lineStart) {
+        const content = `Analyzed ${payload.relativePath} — L${payload.lineStart}–L${payload.lineEnd}`;
+        const messages = [...target.displayMessages];
+        if (!messages.some((message) => message.role === 'tool' && message.content === content)) {
+          messages.push({ id: generateId(), role: 'tool', content, timestamp: event.timestamp, toolCallId: event.eventId });
+        }
+        updates.displayMessages = messages;
       }
       break;
     }
@@ -439,7 +468,7 @@ function applyEventToSnapshotState(
 
       if (streamEvent.type === 'text-delta') {
         const prevLast = messages[messages.length - 1];
-        if (!prevLast || prevLast.role !== 'assistant') {
+        if (!prevLast || prevLast.role !== 'assistant' || (prevLast.toolCalls?.length || 0) > 0) {
           messages.push({
             id: generateId(),
             role: 'assistant',
@@ -468,7 +497,7 @@ function applyEventToSnapshotState(
           updates.activeToolName = toolCall.name;
         }
 
-        if (!prevLast || prevLast.role !== 'assistant') {
+        if (!prevLast || prevLast.role !== 'assistant' || (prevLast.content && prevLast.toolCalls?.length)) {
           messages.push({
             id: generateId(),
             role: 'assistant',
@@ -497,9 +526,9 @@ function applyEventToSnapshotState(
         (a) => a.specialistName === payload.specialistName && a.status === 'running'
       );
       if (existingIdx >= 0 && (payload.status === 'completed' || payload.status === 'failed')) {
-        currentActivities[existingIdx] = payload;
+        currentActivities[existingIdx] = { ...payload, timestamp: currentActivities[existingIdx].timestamp || Date.now() };
       } else {
-        currentActivities.push(payload);
+        currentActivities.push({ ...payload, timestamp: Date.now() });
       }
       updates.specialistActivities = currentActivities;
       break;

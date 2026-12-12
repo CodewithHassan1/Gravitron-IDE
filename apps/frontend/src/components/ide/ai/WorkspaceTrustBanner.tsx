@@ -41,6 +41,15 @@ export function WorkspaceTrustBanner({
     void refreshPolicy();
   }, [refreshPolicy]);
 
+  useEffect(() => {
+    const onTrustUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceId?: string }>).detail;
+      if (detail?.workspaceId === workspaceId) void refreshPolicy();
+    };
+    window.addEventListener('gravitron:workspace-trust-updated', onTrustUpdated);
+    return () => window.removeEventListener('gravitron:workspace-trust-updated', onTrustUpdated);
+  }, [workspaceId, refreshPolicy]);
+
   if (!isRealWorkspace || !workspaceId || !workspacePolicy) {
     return null;
   }
@@ -52,6 +61,7 @@ export function WorkspaceTrustBanner({
     try {
       const updated = await agentManager.setWorkspaceTrust(workspaceId, trustState);
       setWorkspacePolicy(updated);
+      window.dispatchEvent(new CustomEvent('gravitron:workspace-trust-updated', { detail: { workspaceId, trustState } }));
     } catch (err: any) {
       setErrorText(err?.message || 'Failed to update workspace trust.');
     } finally {
@@ -70,6 +80,7 @@ export function WorkspaceTrustBanner({
         sessionId: agentId,
       });
       setWorkspacePolicy(updated);
+      window.dispatchEvent(new CustomEvent('gravitron:workspace-trust-updated', { detail: { workspaceId, trustState: updated.trustState } }));
     } catch (err: any) {
       setErrorText(err?.message || 'Failed to revoke workspace trust.');
     } finally {

@@ -979,6 +979,9 @@ export class AgentSession {
                   this.activeExecutions.set(execution.commandId, execution);
                   this.emit(AgentProtocol.AgentEventType.CommandExecutionUpdated, { execution });
                 },
+                onFileAnalyzed: (file) => {
+                  this.emit(AgentProtocol.AgentEventType.FileAnalyzed, file);
+                },
                 executionId: this.delegation.executionId,
                 userId: this.delegation.userId,
                 orgId: this.delegation.orgId,

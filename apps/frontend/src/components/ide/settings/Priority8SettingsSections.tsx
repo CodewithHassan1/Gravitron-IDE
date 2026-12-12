@@ -26,6 +26,7 @@ import {
 } from '../../../stores/ide/idePreferencesStore';
 import { useNotificationPreferencesStore } from '../../../stores/ide/notificationPreferencesStore';
 import { useModelStore } from '../../../stores/useModelStore';
+import { useAgentStore } from '../../../stores/useAgentStore';
 import { useLayoutStore } from '../../../stores/ide/layoutStore';
 import { WorkspaceManager } from '../../../services/workspace/WorkspaceManager';
 import { AgentProtocol } from '@ag/protocol';
@@ -74,7 +75,7 @@ const TOOL_CATEGORY_META: Array<{
   {
     category: 'network_access',
     label: 'Network & External Requests',
-    desc: 'Access remote URLs or external APIs when permitted.',
+    desc: 'Network-enabled shell tools require one-time approval; persistent grants are unavailable because shell egress is not covered by the extension EgressGuard.',
   },
   {
     category: 'browser_action',
@@ -85,6 +86,7 @@ const TOOL_CATEGORY_META: Array<{
 
 export const GeneralPermissionsSection: React.FC = () => {
   const workspaceId = getActiveWorkspaceId();
+  const activeAgentId = useAgentStore((s) => s.agentId);
   const [policy, setPolicy] = useState<AgentProtocol.WorkspaceTrustPolicyRecord | null>(null);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -142,7 +144,7 @@ export const GeneralPermissionsSection: React.FC = () => {
     if (!api?.getWorkspacePolicy || !workspaceId || workspaceId === 'default') return;
     setLoading(true);
     try {
-      const res = await api.getWorkspacePolicy(workspaceId);
+      const res = await api.getWorkspacePolicy(workspaceId, activeAgentId || undefined);
       if (res) setPolicy(res);
     } catch {
       // ignore if no workspace open
@@ -153,7 +155,7 @@ export const GeneralPermissionsSection: React.FC = () => {
 
   useEffect(() => {
     void refreshPolicy();
-  }, [workspaceId]);
+  }, [workspaceId, activeAgentId]);
 
   const applyPreset = async (preset: 'ask' | 'trusted' | 'restricted') => {
     const api = (window as any).agApi?.agent;
@@ -201,7 +203,7 @@ export const GeneralPermissionsSection: React.FC = () => {
       return;
     }
     try {
-      await api.setToolPermission({ workspaceId, category, rule });
+      await api.setToolPermission({ workspaceId, category, rule, sessionId: rule === 'allow_session' ? activeAgentId || undefined : undefined });
       await refreshPolicy();
       setStatusMsg(`Updated ${category} -> ${rule}`);
     } catch (err: any) {
@@ -297,7 +299,9 @@ export const GeneralPermissionsSection: React.FC = () => {
         <div className="divide-y divide-zinc-800/70">
           {TOOL_CATEGORY_META.map((row) => {
             const currentRule: AgentProtocol.ToolPermissionRule =
-              policy?.permissions?.[row.category] || 'ask';
+              policy?.sessionGrants?.[row.category] === 'allow_session'
+                ? 'allow_session'
+                : policy?.permissions?.[row.category] || 'ask';
             return (
               <div key={row.category} className="py-2.5 flex items-center justify-between gap-4">
                 <div className="min-w-0">
@@ -310,6 +314,7 @@ export const GeneralPermissionsSection: React.FC = () => {
                     )}
                   </div>
                   <div className="text-[11px] text-zinc-400">{row.desc}</div>
+                  <div className="text-[10px] text-zinc-500">Session grants expire with this agent run. Workspace grants persist for this canonical workspace. Destructive actions always ask.</div>
                 </div>
                 <select
                   aria-label={`${row.label} permission`}
@@ -324,7 +329,8 @@ export const GeneralPermissionsSection: React.FC = () => {
                   className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1 text-xs text-zinc-100 focus:border-cyan-400 outline-none shrink-0"
                 >
                   <option value="ask">Ask every time</option>
-                  <option value="allow_workspace">Allow for workspace</option>
+                  <option value="allow_session" disabled={!activeAgentId || row.destructive || row.category === 'network_access'}>Allow for this session</option>
+                  <option value="allow_workspace" disabled={row.category === 'network_access'}>Allow for workspace</option>
                   <option value="deny">Deny</option>
                 </select>
               </div>
