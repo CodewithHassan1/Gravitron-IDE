@@ -65,6 +65,8 @@ export const Channels = {
     WorktreeRemoveRequest: 'git/worktreeRemoveRequest',
   },
   Extensions: {
+    MarketplaceSearchRequest: 'extensions/marketplaceSearchRequest',
+    MarketplaceDetailRequest: 'extensions/marketplaceDetailRequest',
     ListRequest: 'extensions/listRequest',
     InstallFolderRequest: 'extensions/installFolderRequest',
     SetEnabledRequest: 'extensions/setEnabledRequest',

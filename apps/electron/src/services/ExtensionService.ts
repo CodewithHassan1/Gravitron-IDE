@@ -27,6 +27,7 @@ import {
   executeGuardedEgressFetch,
   normalizeAllowedDomain,
 } from './ExtensionEgressGuard';
+import { getOpenVsxExtension, searchOpenVsx } from './OpenVsxRegistry';
 
 export type ExtensionRuntimeStatus =
   | 'stopped'
@@ -1047,6 +1048,16 @@ export class ExtensionService implements IService, IIpcService {
 
   public registerHandlers(): IpcHandlerRegistration[] {
     return [
+      {
+        channel: Channels.Extensions.MarketplaceSearchRequest,
+        handler: async (p?: { query?: string; category?: string; sortBy?: 'relevance' | 'downloadCount' | 'timestamp' | 'rating'; offset?: number; size?: number; refresh?: boolean }) =>
+          await searchOpenVsx(p || {}),
+      },
+      {
+        channel: Channels.Extensions.MarketplaceDetailRequest,
+        handler: async (p: { namespace: string; name: string }) =>
+          await getOpenVsxExtension(p?.namespace, p?.name),
+      },
       {
         channel: Channels.Extensions.ListRequest,
         handler: async () => await this.listExtensions(),

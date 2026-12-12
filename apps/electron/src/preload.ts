@@ -1236,6 +1236,22 @@ contextBridge.exposeInMainWorld('agApi', {
     },
   },
   extensions: {
+    marketplaceSearch: async (payload: { query?: string; category?: string; sortBy?: string; offset?: number; size?: number; refresh?: boolean }) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.MarketplaceSearchRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload,
+      });
+      return unwrapIpcResponse<any>(response);
+    },
+    marketplaceDetail: async (namespace: string, name: string) => {
+      const response = await ipcRenderer.invoke(Channels.Extensions.MarketplaceDetailRequest, {
+        version: ProtocolVersion.V1,
+        requestId: crypto.randomUUID(),
+        payload: { namespace, name },
+      });
+      return unwrapIpcResponse<any>(response);
+    },
     list: async () => {
       const response = await ipcRenderer.invoke(Channels.Extensions.ListRequest, {
         version: ProtocolVersion.V1,

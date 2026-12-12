@@ -1,6 +1,6 @@
 # Gravitron Extension API v1 (`gravitronApiVersion: "1.0"`)
 
-Gravitron IDE runs local extensions inside a **Docker-isolated non-root container** (`node:22-bookworm-slim`). Extensions never execute inside the Electron main process, never receive Gateway secrets or host environment credentials, and fail closed if Docker isolation is unavailable.
+Gravitron IDE runs extensions in an isolated host separate from the Electron main process. On Windows it uses the bundled AppContainer launcher with Job Object limits; Docker is an optional backend on supported configurations. The host fails closed when no verified isolation backend is available. Extensions never receive Gateway secrets or host environment credentials.
 
 ## 1. Manifest (`package.json`)
 
@@ -66,7 +66,8 @@ module.exports = {
 ```
 
 ## 3. Isolation & Security Boundary
-- **Container runtime:** `node:22-bookworm-slim`, `--user 1000:1000`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none`, `--memory 256m`, `--cpus 0.5`, `--pids-limit 32`, `--tmpfs /tmp:rw,noexec,nosuid,size=32m`.
-- **Mounts:** Extension directory at `/ext:ro`; active workspace at `/workspace:ro` **only** when `workspace:read` is declared.
-- **Fail-closed:** If Docker or the isolation image is unavailable, activation returns `blocked_isolation_unavailable` and refuses to fall back to host Node execution.
-- **No public marketplace:** Extensions are installed only from local folders into `~/.gravitron/extensions`.
+- **Windows:** The bundled `gravitron-ext-sandbox.exe` configures AppContainer and Job Object restrictions. The launcher must be present and pass its probe; otherwise execution fails closed unless another verified backend is available.
+- **Docker:** Where selected, the host uses a non-root container, a read-only extension mount and workspace mount, bounded resources, and default-deny networking.
+- **Mounts:** The extension directory is read-only to the host; the active workspace is read-only and mounted only when `workspace:read` is declared.
+- **Fail-closed:** If no verified isolation backend is available, activation returns `blocked_isolation_unavailable` and refuses host Node execution.
+- **Installation:** The current supported installation path is a local extension folder into the per-user Gravitron extension store. Open VSX catalogue browsing does not imply that a listed VS Code extension is compatible or installable.

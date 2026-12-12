@@ -12,7 +12,6 @@ import {
   RefreshCw,
   Search,
   Shield,
-  ShieldAlert,
   Square,
   Terminal,
   Trash2,
@@ -67,12 +66,14 @@ interface InstalledExtensionRecord {
 
 interface HostStatus {
   available: boolean;
-  backend: 'docker_isolated' | 'windows_appcontainer';
-  image: string;
-  apiVersion: string;
-  dockerVersion?: string;
-  reason?: string;
   runningCount: number;
+}
+
+interface RegistryExtension {
+  namespace: string; name: string; version: string; displayName: string; description: string;
+  categories: string[]; tags: string[]; icon?: string; downloadCount?: number; averageRating?: number;
+  timestamp?: string; homepage?: string; license?: string; files?: Record<string, string>;
+  extensionId: string; detailUrl: string; cached?: boolean;
 }
 
 interface CommandOutputState {
@@ -93,7 +94,7 @@ function StatusBadge({ ext }: { ext: InstalledExtensionRecord }) {
         data-testid={`ext-status-${ext.id}`}
         className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-medium shrink-0"
       >
-        Running (Docker)
+        Running
       </span>
     );
   }
@@ -113,7 +114,7 @@ function StatusBadge({ ext }: { ext: InstalledExtensionRecord }) {
         data-testid={`ext-status-${ext.id}`}
         className="px-1.5 py-0.5 rounded bg-red-500/15 border border-red-500/30 text-red-300 text-[10px] font-medium shrink-0"
       >
-        Blocked (No Docker)
+        Isolation unavailable
       </span>
     );
   }
@@ -150,7 +151,6 @@ function StatusBadge({ ext }: { ext: InstalledExtensionRecord }) {
 export function ExtensionsView() {
   const [extensions, setExtensions] = useState<InstalledExtensionRecord[]>([]);
   const [activeTab, setActiveTab] = useState<'extensions' | 'skills' | 'hooks'>('extensions');
-  const [extensionsDir, setExtensionsDir] = useState('');
   const [hostStatus, setHostStatus] = useState<HostStatus | null>(null);
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -160,6 +160,16 @@ export function ExtensionsView() {
   const [notice, setNotice] = useState<string | null>(null);
   const [domainDraft, setDomainDraft] = useState<string>('');
   const [lastCommandOutput, setLastCommandOutput] = useState<CommandOutputState | null>(null);
+  const [marketplaceTab, setMarketplaceTab] = useState<'discover' | 'installed'>('discover');
+  const [registryResults, setRegistryResults] = useState<RegistryExtension[]>([]);
+  const [registryTotal, setRegistryTotal] = useState(0);
+  const [registryCached, setRegistryCached] = useState(false);
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [registryError, setRegistryError] = useState<string | null>(null);
+  const [registryOffset, setRegistryOffset] = useState(0);
+  const [registrySort, setRegistrySort] = useState<'relevance' | 'downloadCount' | 'timestamp'>('downloadCount');
+  const [registryCategory, setRegistryCategory] = useState('');
+  const [registryDetail, setRegistryDetail] = useState<RegistryExtension | null>(null);
 
   const extApi = typeof window !== 'undefined' ? (window as any).agApi?.extensions : null;
   const registeredCmdsRef = React.useRef<Set<string>>(new Set());
@@ -183,11 +193,7 @@ export function ExtensionsView() {
           notifications: Array.isArray(res?.notifications) ? res.notifications : [],
         });
         if (res?.ok) {
-          const backendLabel =
-            res.backend === 'windows_appcontainer'
-              ? 'Windows AppContainer sandbox'
-              : 'Docker host';
-          setNotice(`Command "${command}" succeeded in ${backendLabel} (${res.durationMs}ms).`);
+          setNotice(`Command "${command}" completed (${res.durationMs}ms).`);
         } else {
           setError(`Command "${command}" failed: ${res?.error || 'Unknown error'}`);
         }
@@ -247,11 +253,10 @@ export function ExtensionsView() {
     try {
       const [res, status] = await Promise.all([
         extApi.list(),
-        extApi.getHostStatus ? extApi.getHostStatus().catch(() => null) : Promise.resolve(null),
+        marketplaceTab === 'installed' && extApi.getHostStatus ? extApi.getHostStatus().catch(() => null) : Promise.resolve(null),
       ]);
       const list = Array.isArray(res?.extensions) ? res.extensions : [];
       setExtensions(list);
-      setExtensionsDir(res?.extensionsDir || '');
       if (status) setHostStatus(status);
       syncCommandContributions(list);
     } catch (err: any) {
@@ -259,11 +264,45 @@ export function ExtensionsView() {
     } finally {
       setLoading(false);
     }
-  }, [extApi, syncCommandContributions]);
+  }, [extApi, marketplaceTab, syncCommandContributions]);
+
+  const refreshMarketplace = useCallback(async (offset = 0, force = false) => {
+    if (!extApi?.marketplaceSearch) return;
+    setRegistryLoading(true); setRegistryError(null);
+    try {
+      const result = await extApi.marketplaceSearch({ query, category: registryCategory || undefined, sortBy: query.trim() ? 'relevance' : registrySort, offset, size: 20, refresh: force });
+      setRegistryResults(Array.isArray(result?.extensions) ? result.extensions : []);
+      setRegistryTotal(Number(result?.totalSize) || 0); setRegistryOffset(offset); setRegistryCached(Boolean(result?.cached));
+    } catch (err: any) {
+      setRegistryError(err?.message || 'Open VSX is unavailable. Check your connection and retry.');
+      setRegistryResults([]); setRegistryTotal(0);
+    } finally { setRegistryLoading(false); }
+  }, [extApi, query, registrySort, registryCategory]);
+
+  const openRegistryDetail = useCallback(async (extension: RegistryExtension) => {
+    setRegistryDetail(extension); setRegistryError(null);
+    if (!extApi?.marketplaceDetail) return;
+    try {
+      const detail = await extApi.marketplaceDetail(extension.namespace, extension.name);
+      if (detail?.extensionId === extension.extensionId) setRegistryDetail(detail);
+    } catch (err: any) {
+      setRegistryError(err?.message || 'Could not load current extension details.');
+    }
+  }, [extApi]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (activeTab !== 'extensions' || marketplaceTab !== 'discover') return;
+    const timer = setTimeout(() => void refreshMarketplace(0), 300);
+    return () => clearTimeout(timer);
+  }, [activeTab, marketplaceTab, refreshMarketplace]);
+
+  useEffect(() => {
+    if (activeTab === 'extensions' && marketplaceTab === 'installed') void refresh();
+  }, [activeTab, marketplaceTab, refresh]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -321,7 +360,7 @@ export function ExtensionsView() {
       const activeWs = WorkspaceManager.getActiveWorkspaceId?.() || undefined;
       const res = await extApi.activate(ext.id, activeWs);
       if (res?.ok) {
-        setNotice(`Started ${ext.displayName} in Docker-isolated extension host.`);
+        setNotice(`Started ${ext.displayName}.`);
       } else {
         setError(res?.error || `Failed to start ${ext.displayName}.`);
       }
@@ -440,6 +479,15 @@ export function ExtensionsView() {
         <SkillsAndHooksPanel mode={activeTab} />
       ) : (
       <>
+      <div className="flex items-center gap-1 px-2.5 pt-2 shrink-0">
+        {(['discover', 'installed'] as const).map((tab) => (
+          <button key={tab} type="button" onClick={() => setMarketplaceTab(tab)}
+            className={cn('px-3 py-1.5 rounded-md capitalize text-[11px] border transition-colors', marketplaceTab === tab ? 'bg-sky-500/15 text-sky-200 border-sky-400/30' : 'border-transparent text-muted-foreground hover:bg-muted/50')}>
+            {tab}{tab === 'installed' ? ` (${extensions.length})` : ''}
+          </button>
+        ))}
+        <span className="ml-auto text-[10px] text-muted-foreground">Open VSX Registry</span>
+      </div>
       {/* Header */}
       <div className="p-2.5 border-b border-border flex flex-col gap-2 shrink-0">
         <div className="flex items-center gap-1.5">
@@ -447,13 +495,21 @@ export function ExtensionsView() {
             <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Filter installed extensions..."
+              placeholder={marketplaceTab === 'discover' ? 'Search Open VSX extensions...' : 'Filter installed extensions...'}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               className="w-full pl-7 pr-2 py-1 rounded bg-background border border-border text-xs outline-none focus:border-[#00f0ff]"
             />
           </div>
-          <button
+          {marketplaceTab === 'discover' && <>
+            <select aria-label="Sort marketplace results" value={registrySort} onChange={(event) => setRegistrySort(event.target.value as typeof registrySort)} className="px-2 py-1 rounded bg-background border border-border text-[10px] text-foreground">
+              <option value="downloadCount">Popular</option><option value="timestamp">Recently published</option><option value="relevance">Relevance</option>
+            </select>
+            <select aria-label="Filter marketplace category" value={registryCategory} onChange={(event) => setRegistryCategory(event.target.value)} className="px-2 py-1 rounded bg-background border border-border text-[10px] text-foreground">
+              <option value="">All categories</option>{Array.from(new Set(registryResults.flatMap((item) => item.categories))).sort().map((category) => <option key={category} value={category}>{category}</option>)}
+            </select>
+          </>}
+          {marketplaceTab === 'installed' && <button
             type="button"
             title="Install extension from local folder"
             onClick={() => void handleInstallFromFolder()}
@@ -461,82 +517,23 @@ export function ExtensionsView() {
           >
             <FolderPlus className="w-3.5 h-3.5" />
             <span>Install</span>
-          </button>
+          </button>}
           <button
             type="button"
             title="Refresh extensions"
-            onClick={() => void refresh()}
+            onClick={() => marketplaceTab === 'discover' ? void refreshMarketplace(0, true) : void refresh()}
             className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground shrink-0"
           >
             <RefreshCw className={cn('w-3.5 h-3.5', loading && 'animate-spin')} />
           </button>
         </div>
 
-        <div
-          data-testid="extension-host-status"
-          className={cn(
-            'text-[11px] border rounded-xl px-2.5 py-2 flex items-start justify-between gap-2',
-            hostStatus?.available
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-          )}
-        >
-          <div className="flex items-start gap-2 min-w-0">
-            {hostStatus?.available ? (
-              <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-            ) : (
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-            )}
-            <div className="min-w-0">
-              <div className="font-medium flex items-center gap-1.5 flex-wrap">
-                <span>
-                  {hostStatus?.available
-                    ? hostStatus.backend === 'windows_appcontainer'
-                      ? `Windows AppContainer Sandbox Ready (API v${hostStatus.apiVersion})`
-                      : `Docker Extension Host Ready (API v${hostStatus.apiVersion})`
-                    : 'Isolated Extension Host Unavailable'}
-                </span>
-                <span
-                  data-testid="extension-host-backend-pill"
-                  className={cn(
-                    'px-1.5 py-0.2 rounded-full text-[9px] border',
-                    hostStatus?.available
-                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                      : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-                  )}
-                >
-                  {hostStatus?.available
-                    ? hostStatus.backend === 'windows_appcontainer'
-                      ? 'Windows-Native · No Docker'
-                      : 'Docker Isolated'
-                    : 'Fail-Closed'}
-                </span>
-              </div>
-              <div className="text-[10px] opacity-85 mt-0.5 leading-relaxed">
-                {hostStatus?.available
-                  ? hostStatus.backend === 'windows_appcontainer'
-                    ? `Local store: ${extensionsDir || '~/.gravitron/extensions'} · OS AppContainer + Job Object sandbox active (Docker optional)`
-                    : `Local store: ${extensionsDir || '~/.gravitron/extensions'} · Docker container sandbox active`
-                  : hostStatus?.reason &&
-                      !/failed to connect to the docker|npipe:|dockerDesktopLinuxEngine|pipe\/docker/i.test(
-                        hostStatus.reason
-                      )
-                    ? hostStatus.reason
-                    : 'No verified isolation backend is available. Unsandboxed host execution is intentionally disabled.'}
-              </div>
-            </div>
+        {marketplaceTab === 'installed' && !hostStatus?.available && (
+          <div role="status" className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
+            <span>Extension host unavailable. Installed extensions cannot be started right now.</span>
+            <button type="button" onClick={() => void refresh()} className="underline underline-offset-2 shrink-0">Retry</button>
           </div>
-          {!hostStatus?.available && (
-            <button
-              type="button"
-              data-testid="extension-host-retry-btn"
-              onClick={() => void refresh()}
-              className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-[10px] font-medium shrink-0"
-            >
-              Retry
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
       {error && (
@@ -557,7 +554,43 @@ export function ExtensionsView() {
         </div>
       )}
 
-      {/* List */}
+      {marketplaceTab === 'discover' ? (
+      <>
+      <div data-testid="marketplace-list" className="flex-1 overflow-y-auto divide-y divide-border/50">
+        {registryLoading && registryResults.length === 0 ? <div className="p-6 text-center text-muted-foreground">Loading Open VSX catalogue…</div> : null}
+        {registryError && <div role="alert" className="p-4 text-center text-amber-200">{registryError}</div>}
+        {!registryLoading && !registryError && registryResults.length === 0 && <div className="p-6 text-center text-muted-foreground">No extensions found. Try another search.</div>}
+        {registryResults.map((extension) => {
+          const installed = extensions.find((item) => item.id.toLowerCase() === extension.extensionId.toLowerCase());
+          return <button key={extension.extensionId} type="button" onClick={() => void openRegistryDetail(extension)}
+            className="w-full text-left p-3 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400">
+            <div className="flex gap-3">
+              <div className="w-9 h-9 rounded-md bg-sky-500/10 text-sky-300 flex items-center justify-center shrink-0"><Blocks className="w-4 h-4" /></div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2"><span className="font-semibold text-foreground truncate">{extension.displayName}</span><span className="text-[10px] text-muted-foreground">v{extension.version}</span>{installed && <span className="text-[9px] text-emerald-300 border border-emerald-500/25 rounded px-1">Installed</span>}</div>
+                <div className="text-[10px] text-muted-foreground">{extension.namespace} · {extension.extensionId}</div>
+                <p className="text-[11px] text-zinc-400 mt-1 line-clamp-2">{extension.description || 'No description provided by publisher.'}</p>
+                <div className="flex gap-2 mt-1 text-[9px] text-muted-foreground">{extension.downloadCount !== undefined && <span>{extension.downloadCount.toLocaleString()} downloads</span>}{extension.averageRating !== undefined && <span>★ {extension.averageRating.toFixed(1)}</span>}{extension.categories.slice(0, 2).map((category) => <span key={category} className="rounded bg-muted px-1">{category}</span>)}</div>
+              </div>
+            </div>
+          </button>;
+        })}
+      </div>
+      {registryDetail && <div className="border-t border-border bg-background/95 p-3 max-h-64 overflow-y-auto shrink-0" data-testid="marketplace-detail">
+        <div className="flex items-start justify-between gap-2"><div><h3 className="font-semibold text-foreground">{registryDetail.displayName}</h3><div className="text-[10px] text-muted-foreground">{registryDetail.extensionId} · v{registryDetail.version}</div></div><button type="button" onClick={() => setRegistryDetail(null)} className="text-muted-foreground hover:text-foreground" aria-label="Close extension details">×</button></div>
+        <p className="text-[11px] text-zinc-300 mt-2 whitespace-pre-wrap">{registryDetail.description || 'No description provided.'}</p>
+        <p className="text-[10px] text-amber-200 mt-2">Compatibility with Gravitron API v1 has not been assessed. Marketplace extensions are browseable; installation is unavailable until package validation and compatibility checks are implemented.</p>
+        <div className="flex flex-wrap gap-2 text-[10px] text-muted-foreground mt-2">{registryDetail.license && <span>License: {registryDetail.license}</span>}{registryDetail.categories.map((category) => <span key={category} className="rounded bg-muted px-1.5 py-0.5">{category}</span>)}</div>
+        <a href={registryDetail.detailUrl} target="_blank" rel="noreferrer" className="inline-block mt-2 text-[10px] text-sky-300 hover:underline">View on Open VSX</a>
+      </div>}
+      <div className="flex items-center justify-between px-3 py-2 border-t border-border text-[10px] text-muted-foreground shrink-0">
+        <span>{registryCached ? 'Cached catalogue results' : 'Live registry results'} · {registryTotal.toLocaleString()} total</span>
+        <div className="flex items-center gap-2"><button type="button" disabled={registryOffset === 0 || registryLoading} onClick={() => void refreshMarketplace(Math.max(0, registryOffset - 20))} className="px-2 py-1 rounded border border-border disabled:opacity-40">Previous</button><span>{Math.floor(registryOffset / 20) + 1}</span><button type="button" disabled={registryOffset + 20 >= registryTotal || registryLoading} onClick={() => void refreshMarketplace(registryOffset + 20)} className="px-2 py-1 rounded border border-border disabled:opacity-40">Next</button></div>
+      </div>
+      </>
+      ) : (
+      <>
+      {/* Installed extensions */}
       <div className="flex-1 overflow-y-auto divide-y divide-border/50">
         {filtered.length === 0 ? (
           <div className="p-6 text-center flex flex-col items-center gap-2 text-muted-foreground">
@@ -624,7 +657,7 @@ export function ExtensionsView() {
                         data-testid={`ext-start-${ext.id}`}
                         title={
                           canStart
-                            ? 'Start extension in Docker-isolated host'
+                            ? 'Start extension in the isolated host'
                             : 'Extension must be enabled and compatible to start'
                         }
                         onClick={() => void handleActivate(ext)}
@@ -678,10 +711,10 @@ export function ExtensionsView() {
             <span>API: {selected.apiVersion || 'missing'}</span>
             <span>·</span>
             <span>
-              Backend: Docker Isolated (--network none, read-only rootfs ·{' '}
+              {selected.runtimeStatus === 'running' ? 'Isolated host active' : 'Isolated host starts when enabled'} · Network: {' '}
               {selected.networkActive
-                ? `Egress Guard (${(selected.allowedDomains || []).join(', ') || '0 domains'})`
-                : 'Egress: Denied'}
+                    ? `approved domains (${(selected.allowedDomains || []).join(', ') || 'none'})`
+                    : 'blocked'}
               )
             </span>
             {selected.workspaceMounted && (
@@ -703,7 +736,7 @@ export function ExtensionsView() {
                     Audited Egress Guard ({selected.networkApproved ? 'Approved' : 'Default-Deny'})
                   </div>
                   <div className="opacity-85">
-                    Container always runs with --network none. Approved HTTPS hostnames route through the main-process guard (private/loopback/metadata IPs &amp; redirects blocked).
+                    Network access starts blocked. Approved HTTPS hosts use the main-process egress guard; private addresses and unsafe redirects are blocked.
                   </div>
                 </div>
                 <button
@@ -829,6 +862,8 @@ export function ExtensionsView() {
             </div>
           )}
         </div>
+      )}
+      </>
       )}
       </>
       )}
